@@ -368,8 +368,8 @@ static const char *raw_get(const char *name) {
 // picture between black bars. The sizes are the ones the installer lays the HUD out for (installer/steps.py
 // ASPECT_SIZES, ui/menu.cpp row_output_res): of the display's shape within 1%, the smallest at least 1080 high that fits
 // the display, else the largest that fits. A 16:9 display, an unknown one or one of another shape keeps 1920x1080.
-// Xbox or keyboard prompts keep 1920x1080 too: the setup builds their folders for 16:9 only (romfs.c overlay_init), so
-// a default of another shape would trade the prompts the player chose for the Switch ones.
+// Prefer the display's exact dimensions when the matching HUD layout exists. A prompt style with no shaped
+// overlay keeps the 16:9 default so the first launch can still show the player's chosen prompts.
 static const unsigned SHAPED[][2] = {
     {2560, 1080}, {3440, 1440}, {3840, 1600}, {5120, 2160},             // 21:9
     {3840, 1080}, {5120, 1440},                                         // 32:9
@@ -378,9 +378,14 @@ static const unsigned SHAPED[][2] = {
 };
 static char screen_res[16];   // set once by cfg_init, "" for none
 
-static int switch_prompts(void) {
+static int screen_layout_ready(unsigned w, unsigned h) {
     const char *p = raw_get(PREFIX "PROMPTS"), *l = raw_get(PREFIX "PAD_LAYOUT");
-    return (!p || !strcasecmp(p, "nintendo")) && !(l && !strcasecmp(l, "xbox_prompts"));
+    if (l && !strcasecmp(l, "xbox_prompts")) return 0;
+    if (!romfs_shaped_ready(w, h)) return 0;
+    if (!p || !strcasecmp(p, "nintendo")) return 1;
+    if (!strcasecmp(p, "keyboard")) return romfs_shaped_prompts_ready(w, h, "romfs-patches-keyboard");
+    if (!strcasecmp(p, "pc")) return romfs_shaped_prompts_ready(w, h, "romfs-patches-pc");
+    return 0;
 }
 
 static void screen_default(void) {
@@ -388,17 +393,23 @@ static void screen_default(void) {
     if (!plat_screen_size(&sw, &sh)) return;
     double r = (double)sw / sh;
     if (fabs(r / (16.0 / 9.0) - 1) <= 0.01) return;
-    int best = -1, fit = -1;
-    for (int i = 0; i < (int)(sizeof SHAPED / sizeof *SHAPED); i++) {
-        unsigned w = SHAPED[i][0], h = SHAPED[i][1];
-        if (fabs((double)w / h / r - 1) > 0.01 || w > (unsigned)sw || h > (unsigned)sh) continue;
-        if (fit < 0 || w > SHAPED[fit][0]) fit = i;   // the largest that fits
-        if (h >= 1080 && (best < 0 || w < SHAPED[best][0])) best = i;
+    if (!(sw & 1) && !(sh & 1) && sw >= 1280 && sh >= 720 && sw <= 7680 && sh <= 4320 &&
+        screen_layout_ready((unsigned)sw, (unsigned)sh)) {
+        snprintf(screen_res, sizeof screen_res, "%ux%u", (unsigned)sw, (unsigned)sh);
+    } else {
+        int best = -1, fit = -1;
+        for (int i = 0; i < (int)(sizeof SHAPED / sizeof *SHAPED); i++) {
+            unsigned w = SHAPED[i][0], h = SHAPED[i][1];
+            if (fabs((double)w / h / r - 1) > 0.01 || w > (unsigned)sw || h > (unsigned)sh ||
+                !screen_layout_ready(w, h)) continue;
+            if (fit < 0 || w > SHAPED[fit][0]) fit = i;
+            if (h >= 1080 && (best < 0 || w < SHAPED[best][0])) best = i;
+        }
+        if (best < 0) best = fit;
+        if (best < 0) return;
+        snprintf(screen_res, sizeof screen_res, "%ux%u", SHAPED[best][0], SHAPED[best][1]);
     }
-    if (best < 0) best = fit;
-    if (best < 0) return;
-    snprintf(screen_res, sizeof screen_res, "%ux%u", SHAPED[best][0], SHAPED[best][1]);
-    if (!raw_get(PREFIX "OUTPUT_RES") && switch_prompts())
+    if (!raw_get(PREFIX "OUTPUT_RES"))
         rt_log("cfg: the display is %dx%d: output_res defaults to %s, its shape (totk.ini output_res sets another)", sw,
                sh, screen_res);
 }
@@ -411,7 +422,7 @@ const char *cfg_get(const char *name) {
         if (legacy) return !strcmp(legacy, "0") ? "stick" : "direct";
     }
     if (!profile_of())
-        return screen_res[0] && !strcasecmp(name + PREFIX_LEN, "OUTPUT_RES") && switch_prompts() ? screen_res : NULL;
+        return screen_res[0] && !strcasecmp(name + PREFIX_LEN, "OUTPUT_RES") ? screen_res : NULL;
     for (size_t i = 0; i < sizeof DECK / sizeof *DECK; i++)
         if (!strcasecmp(DECK[i].key, name + PREFIX_LEN)) return DECK[i].value;
     return NULL;

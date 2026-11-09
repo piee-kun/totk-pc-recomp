@@ -124,9 +124,10 @@ static void script_load(void) {
     rt_log("input: script %s, %d events", path, script_n);
 }
 
-static void script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
+static unsigned script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
     if (!script_state) script_load();
-    if (!script_n) return;
+    if (!script_n) return 0;
+    unsigned sticks = 0;
     uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), tick = frame_step_ticks();
     int64_t w = frame_step_world_us();
     for (int i = 0; i < script_n; i++) {
@@ -144,9 +145,13 @@ static void script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
             int64_t x = (int64_t)script_mouse[0] + e->x, y = (int64_t)script_mouse[1] + e->y;
             script_mouse[0] = (int32_t)(x < INT32_MIN ? INT32_MIN : x > INT32_MAX ? INT32_MAX : x);
             script_mouse[1] = (int32_t)(y < INT32_MIN ? INT32_MIN : y > INT32_MAX ? INT32_MAX : y);
-        } else if (e->stick) { int32_t *s = e->stick == 1 ? sl : sr; s[0] = e->x; s[1] = e->y; }
-        else *b |= 1ull << e->bit;
+        } else if (e->stick) {
+            int32_t *s = e->stick == 1 ? sl : sr;
+            s[0] = e->x, s[1] = e->y;
+            sticks |= (unsigned)e->stick;
+        } else *b |= 1ull << e->bit;
     }
+    return sticks;
 }
 
 // TOTK_INPUT_RECORD=<file>: writes the merged input as TOTK_INPUT_SCRIPT lines, one per button press and per stick
@@ -241,7 +246,7 @@ static void rec_apply(uint64_t b, const int32_t sl[2], const int32_t sr[2]) {
 
 void input_direct_mouse_sample(int enabled, int32_t *dx, int32_t *dy) {
     plat_mutex_lock(&lock);
-    enabled = enabled && !g_block && !g_menu;
+    enabled = enabled && !g_block && !g_menu && !input_direct_mouse_selector_active();
     *dx = script_mouse[0]; *dy = script_mouse[1];
     script_mouse[0] = script_mouse[1] = 0;
     if (!enabled) { *dx = *dy = 0; }
@@ -458,7 +463,7 @@ int input_direct_mouse_selector_active(void) { return __atomic_load_n(&mouse_sel
 
 // Selector 1 is a radial wheel, 2..4 are distinct horizontal quick lists; only a wheel retains a virtual cursor.
 // Under `lock`.
-static void mouse_camera(int32_t out[2], int selector, int aim) {
+static void mouse_camera(int32_t out[2], int selector, int aim, int scripted_wheel) {
     static uint64_t frame = ~0ull, t0;
     static int32_t held[2];
     static int was_selector;
@@ -483,14 +488,24 @@ static void mouse_camera(int32_t out[2], int selector, int aim) {
         return;
     }
 
-    if (!input_direct_mouse_enabled() || !ikb_captured()) selector = 0;
+    if ((!cap && !scripted_wheel) || (selector > 1 && !input_direct_mouse_enabled())) selector = 0;
     __atomic_store_n(&mouse_selector, selector, __ATOMIC_RELAXED);
     if (selector) {
         if (was_selector != selector) cursor[0] = cursor[1] = 0, row = (InputMouseRow){0};
         was_selector = selector;
-        ikb_mouse_take(&dx, &dy);
-        if (selector == 1) input_direct_mouse_radial(dx, dy, mouse_sens_get(), cursor, out);
-        else input_direct_mouse_row(dx, mouse_sens_get(), now, &row, out);
+        if (cap) ikb_mouse_take(&dx, &dy);
+        if (selector == 1) {
+            if (scripted_wheel) {
+                int64_t x = (int64_t)dx + script_mouse[0], y = (int64_t)dy + script_mouse[1];
+                dx = (int32_t)(x < INT32_MIN ? INT32_MIN : x > INT32_MAX ? INT32_MAX : x);
+                dy = (int32_t)(y < INT32_MIN ? INT32_MIN : y > INT32_MAX ? INT32_MAX : y);
+                script_mouse[0] = script_mouse[1] = 0;
+            }
+            // The custom scheme's wheel has its own travel, independent of camera sensitivity.
+            float sensitivity = input_kbm_scheme() ? 1.0f : mouse_sens_get();
+            input_direct_mouse_radial(dx, dy, sensitivity, cursor, out);
+            camlog(dx, dy, out, cap, 4, aim);
+        } else input_direct_mouse_row(dx, mouse_sens_get(), now, &row, out);
         held[0] = held[1] = 0; frame = ~0ull;
         return;
     }
@@ -919,8 +934,13 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     uint64_t b = 0;
     uint64_t pad_bits = 0; // the gamepad's own bits: the host chords are read from these under the PC scheme
     int32_t sl[2] = {0, 0}, sr[2] = {0, 0};
-    int scheme = 0;
+    int scheme = 0, mouse_polled = 0;
+    static int scripted_wheel_was_held;
+    uint64_t scripted_buttons = 0;
+    int32_t scripted_left[2], scripted_right[2];
     plat_mutex_lock(&lock);
+    const unsigned scripted_sticks = script_apply(&scripted_buttons, scripted_left, scripted_right);
+    const int scripted_wheel = (scripted_buttons >> B_L) & 1;
     if (!state) start();
     if (state > 0) {
         binds_refresh();
@@ -995,14 +1015,18 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
                 pick(&sr[0], &sr[1], k[0], k[1]);
             }
             input_toggles(&key_bits, sl, menu_open);
-            b = pad_bits | key_bits;
+            b = pad_bits | key_bits | scripted_buttons;
             int selector = b & (1ull << B_L) ? 1 : b & (1ull << B_UP) ? 2 :
                            b & (1ull << B_LEFT) ? 3 : b & (1ull << B_RIGHT) ? 4 : 0;
             // Only while the wheel or a strip is on screen (menu_cursor.c reads the focused screen): L also soothes the
             // horse and turns menu tabs, the D-pad does other things too, and then the mouse stays on the camera.
             // Before the screens were read (the menu cursor off) the buttons alone decide, as before.
-            if (selector && menu_cursor_shortcut() == 0) selector = 0;
-            mouse_camera(k, selector, (b >> B_ZR) & 1);
+            int ctx = screen_watch_ctx(menu_open);
+            const int scheme_wheel = scheme && selector == 1 &&
+                (ctx == KBM_SC_WORLD || ctx == KBM_SC_GAMEPLAY || ctx == KBM_SC_AIM || ctx == KBM_SC_ABILITY);
+            if (menu_open || (selector && !scheme_wheel && !scripted_wheel && menu_cursor_shortcut() == 0)) selector = 0;
+            mouse_camera(k, selector, (b >> B_ZR) & 1, scripted_wheel);
+            mouse_polled = 1;
             // On the map the left stick moves the cursor and the right one zooms: the mouse moves the cursor there,
             // the scroll wheel zooms (map_zoom_stick). Elsewhere the wheel is unbound; its notches are dropped.
             int map = menu_cursor_map();
@@ -1028,7 +1052,16 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
         if (pad_used) __atomic_store_n(&g_kbm_last, 0, __ATOMIC_RELAXED);
         else if (kbm_used) __atomic_store_n(&g_kbm_last, 1, __ATOMIC_RELAXED);
     }
-    script_apply(&b, sl, sr);
+    // A replay can hold L and feed raw MOUSE events to the same radial selector without a foreground window.
+    if (!mouse_polled && (scripted_wheel || scripted_wheel_was_held)) {
+        int32_t k[2];
+        mouse_camera(k, scripted_wheel, 0, scripted_wheel);
+        pick(&sr[0], &sr[1], k[0], k[1]);
+    }
+    scripted_wheel_was_held = scripted_wheel;
+    b |= scripted_buttons;
+    if (scripted_sticks & 1) memcpy(sl, scripted_left, sizeof sl);
+    if (scripted_sticks & 2) memcpy(sr, scripted_right, sizeof sr);
     rec_apply(b, sl, sr);
     // Minus and Plus held together (gamepad or keys) open or close the menu and never reach the game
     static int combo_held;

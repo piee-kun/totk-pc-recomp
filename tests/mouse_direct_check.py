@@ -21,7 +21,7 @@ static uint64_t now=1000000000;
 static GuestFn hook, activity_hook, begin_hook, angles_hook, hand_hook, load_hook, state_hook;
 const char *cfg_get(const char *key) { (void)key; return mode ? "direct" : "stick"; }
 const char *cfg_value(const char *key) { return cfg_get(key); }
-double cfg_double(const char *key) { (void)key; return 1; }
+double cfg_double(const char *key) { return !strcmp(key,"TOTK_MOUSE_DIRECT_PITCH") ? 1.3725 : 1; }
 int rt_patch_set(const char *s) { return strcmp(s,"mouse_direct") ? -1 : 0; }   // no fov / aspect set: 16:9, 50 deg
 int rt_patch_enabled(int s) { (void)s; return patched; }
 int ikb_captured(void) { return captured; }
@@ -273,6 +273,10 @@ int main(void) {
         assert(selector[0]==held_selector[0] && selector[1]==held_selector[1]);
     }
     input_direct_mouse_radial(-100,-50,1,cursor,selector); assert(!selector[0] && !selector[1]);
+    for(int i=0;i<10;i++) input_direct_mouse_radial(1,0,1,cursor,selector);
+    assert(!selector[0] && !selector[1]);   // the center does not select a wedge
+    for(int i=0;i<30;i++) input_direct_mouse_radial(1,0,1,cursor,selector);
+    assert(selector[0]>0 && !selector[1]);   // slow movement still accumulates
     input_direct_mouse_radial(100000,100000,1,cursor,selector);
     assert((int64_t)selector[0]*selector[0]+(int64_t)selector[1]*selector[1]<=32768ll*32768);
     // Quick lists must not latch a wheel direction or automatically drain a large flick after the mouse stops.
@@ -592,21 +596,23 @@ InputMap input_map;
 void ikb_cursor_update(void) { abort(); }
 void ikb_menu_closed(void) { abort(); }
 int cfg_bool(const char *key) { (void)key; abort(); }
-int input_menu_gate(int *h,int open,uint64_t *b,int32_t s[4]) { (void)h;(void)open;(void)b;(void)s;abort(); }
-int input_overlay_gate(int *h,uint64_t *b) { (void)h;(void)b;abort(); }
+int input_menu_gate(int *h,int open,uint64_t *b,int32_t s[4],uint64_t from) { (void)h;(void)open;(void)b;(void)s;(void)from;abort(); }
+int input_overlay_gate(int *h,uint64_t *b,uint64_t from) { (void)h;(void)b;(void)from;abort(); }
 int menu_is_open(void) { abort(); }
 void menu_toggle(void) { abort(); }
 void menu_perf_cycle(void) { abort(); }
 const char *input_action_name(int action) { (void)action;abort(); }
 void input_map_configure(void) { abort(); }
 int input_direct_mouse_active(void) { return 1; }
-int input_direct_mouse_enabled(void) { return 1; }
-static int row_calls, radial_calls, live_mouse;
+static int direct_enabled=1;
+int input_direct_mouse_enabled(void) { return direct_enabled; }
+static int row_calls, radial_calls, live_mouse, custom_scheme;
+static float radial_sensitivity;
 void input_direct_mouse_row(int32_t dx,float sensitivity,uint64_t now,InputMouseRow *row,int32_t out[2]) {
     (void)dx;(void)sensitivity;(void)now; row_calls++; out[0]=123;out[1]=0;row->direction=1;
 }
 void input_direct_mouse_radial(int32_t dx,int32_t dy,float sensitivity,float cursor[2],int32_t out[2]) {
-    (void)dx;(void)dy;(void)sensitivity;radial_calls++;cursor[0]=1;out[0]=456;out[1]=789;
+    (void)dx;(void)dy;radial_sensitivity=sensitivity;radial_calls++;cursor[0]=1;out[0]=456;out[1]=789;
 }
 static const char *script_path;
 static uint64_t test_tick;
@@ -614,10 +620,22 @@ static int64_t test_world=-1;
 const char *cfg_get(const char *key) {
     if (!strcmp(key,"TOTK_INPUT_SCRIPT")) return script_path;
     if (!strcmp(key,"TOTK_INPUT")) return "none";
+    if (!strcmp(key,"TOTK_KBM_SCHEME")) return custom_scheme ? "1" : "0";
     return NULL;
 }
+const char *cfg_value(const char *key) { const char *v=cfg_get(key); return v ? v : ""; }
+int cfg_int(const char *key) { (void)key; return 0; }
+const char *input_key_name(int key) { (void)key; return NULL; }
+int ikb_wheel_take(void) { return 0; }
+int ikb_down(int key) { (void)key; return 0; }
+bool SDL_GamepadConnected(SDL_Gamepad *pad) { (void)pad; return false; }
+bool SDL_GamepadHasSensor(SDL_Gamepad *pad, SDL_SensorType type) { (void)pad; (void)type; return false; }
+MotionFusion *motion_global(void) { abort(); }
+void motion_feed(MotionFusion *m,const double a[3],const double g[3],uint64_t t) {
+    (void)m; (void)a; (void)g; (void)t; abort();
+}
 unsigned cfg_version(void) { return 0; }
-double cfg_double(const char *key) { (void)key; return 1; }
+double cfg_double(const char *key) { (void)key; return 1.3; }
 uint64_t frame_step_ticks(void) { return test_tick; }
 int64_t frame_step_world_us(void) { return test_world; }
 void rt_log(const char *fmt, ...) { (void)fmt; }
@@ -646,12 +664,18 @@ int main(int argc,char **argv) {
     assert(strstr(line,"MOUSE -100 50")); assert(!fgets(line,sizeof line,rec));
     fclose(rec); rec_state=-1;
     live_mouse=1;
-    mouse_camera(right,1); assert(radial_calls==1 && !row_calls && right[0]==456 && right[1]==789);
-    assert(input_direct_mouse_selector_active());
-    mouse_camera(right,2); assert(row_calls==1 && radial_calls==1 && right[0]==123 && !right[1]);
-    mouse_camera(right,0); assert(!input_direct_mouse_selector_active() && !right[0] && !right[1]);
-    mouse_camera(right,3); assert(row_calls==2 && right[0]==123 && !right[1]);
-    live_mouse=0; mouse_camera(right,3);
+    mouse_camera(right,1,0,0); assert(radial_calls==1 && !row_calls && right[0]==456 && right[1]==789);
+    assert(input_direct_mouse_selector_active() && radial_sensitivity==1.3f);
+    mouse_camera(right,2,0,0); assert(row_calls==1 && radial_calls==1 && right[0]==123 && !right[1]);
+    mouse_camera(right,0,0,0); assert(!input_direct_mouse_selector_active() && !right[0] && !right[1]);
+    mouse_camera(right,3,0,0); assert(row_calls==2 && right[0]==123 && !right[1]);
+    live_mouse=0; mouse_camera(right,3,0,0);
+    assert(!input_direct_mouse_selector_active() && !right[0] && !right[1]);
+    live_mouse=1; direct_enabled=0; custom_scheme=1;
+    mouse_camera(right,1,0,0);
+    assert(radial_calls==2 && input_direct_mouse_selector_active() && right[0]==456);
+    assert(radial_sensitivity==1.0f);
+    mouse_camera(right,0,0,0);
     assert(!input_direct_mouse_selector_active() && !right[0] && !right[1]);
     puts("direct mouse: one-shot script replay, host-menu blocking and raw-count recording passed");
     puts("direct mouse: separate wheel/list routing, selector ownership and release passed");

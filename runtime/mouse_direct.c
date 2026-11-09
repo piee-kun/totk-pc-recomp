@@ -79,12 +79,15 @@ int input_direct_mouse_shake(void) { return __atomic_load_n(&shake_side, __ATOMI
 
 void input_direct_mouse_radial(int32_t dx, int32_t dy, float sensitivity, float cursor[2], int32_t out[2]) {
     if (!(sensitivity > 0)) { cursor[0] = cursor[1] = 0; out[0] = out[1] = 0; return; }
-    cursor[0] += dx * (double)sensitivity / 200;
-    cursor[1] -= dy * (double)sensitivity / 200;
+    cursor[0] += dx * (double)sensitivity / 220;
+    cursor[1] -= dy * (double)sensitivity / 220;
     double length = hypot(cursor[0], cursor[1]);
     if (length > 1) { cursor[0] /= length; cursor[1] /= length; }
-    out[0] = (int32_t)lrint(cursor[0] * 32767);
-    out[1] = (int32_t)lrint(cursor[1] * 32767);
+    if (length * length < 0.02) out[0] = out[1] = 0;
+    else {
+        out[0] = (int32_t)lrint(cursor[0] * 32767);
+        out[1] = (int32_t)lrint(cursor[1] * 32767);
+    }
 }
 
 void input_direct_mouse_row(int32_t dx, float sensitivity, uint64_t now, InputMouseRow *row, int32_t out[2]) {

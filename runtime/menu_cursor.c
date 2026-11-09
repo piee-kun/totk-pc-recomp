@@ -554,5 +554,19 @@ int menu_cursor_shortcut(void) {
     Focus f = focus_now();
     char nm[48] = "";
     if (f.screen) layout_name(f.screen, nm, sizeof nm);
-    return f.screen && (!strcmp(nm, "ShortCutMainItem_00") || !strcmp(nm, "ShortCut_00"));
+    if (!strcmp(nm, "ShortCutMainItem_00") || !strcmp(nm, "ShortCut_00")) return 1;
+
+    // The ability wheel and the quick strips can open without a box cursor.
+    uint64_t sm = screen_mgr();
+    if (!sm) return 0;
+    int32_t n = (int32_t)rd32(sm + SM_COUNT);
+    uint64_t arr = rd64(sm + SM_SCREENS);
+    if (n <= 0 || n > 1024 || !ok_at(arr, 8ull * (uint64_t)n)) return 0;
+    for (int32_t i = 0; i < n; i++) {
+        uint64_t scr = rd64(arr + 8ull * (uint64_t)i);
+        if (!game_object(scr, SCR_REQUEST + 1) || rd8(scr + SCR_STATE) != SCR_OPENED) continue;
+        layout_name(scr, nm, sizeof nm);
+        if (!strcmp(nm, "ShortCutMainItem_00") || !strcmp(nm, "ShortCut_00")) return 1;
+    }
+    return 0;
 }

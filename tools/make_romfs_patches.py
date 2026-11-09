@@ -44,7 +44,9 @@ added (tools/button_icons.py, which needs fontTools):
 --xbox-prompts is the older name of --prompts xbox.
 
 Input: build/extracted/<version>/romfs (romfs.bin and index.json, verified by tools/extract.py). Output:
-build/<version>/romfs-patches/<path> by default (romfs-patches-<style> with --prompts), and <out>/manifest.tsv (path, size, SHA-256 of the overlay, SHA-256 of the original). Run with .venv-py314.
+build/<version>/romfs-patches/<path> by default. With --prompts the directory is romfs-patches-<style>,
+or romfs-patches-<style>-<w>x<h> when --aspect is also supplied. The output includes manifest.tsv
+(path, size, SHA-256 of the overlay, SHA-256 of the original). Run with .venv-py314.
 """
 import argparse
 import compression.zstd as zstd
@@ -69,7 +71,10 @@ ap.add_argument('--prompts', choices=('xbox', 'xbox-label', 'keyboard'),
 ap.add_argument('--xbox-prompts', dest='prompts', action='store_const', const='xbox', help='the same as --prompts xbox')
 args = ap.parse_args()
 args.romfs = args.romfs or root / 'build/extracted' / args.version / 'romfs'
-args.out = args.out or root / 'build' / args.version / (f'romfs-patches-{args.prompts}' if args.prompts else 'romfs-patches')
+suffix = f'-{args.prompts}' if args.prompts else ''
+if args.prompts and args.aspect:
+    suffix += f'-{args.aspect.lower()}'
+args.out = args.out or root / 'build' / args.version / f'romfs-patches{suffix}'
 index = json.loads((args.romfs / 'index.json').read_text())
 assert index['status'] == 'pass'
 files = {f['path']: f for f in index['files']}

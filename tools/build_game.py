@@ -343,6 +343,12 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
     vma = f'{cmd_path(DEPS / "include")} -I {cmd_path(DEPS / "include" / "vma")}' if DEPS else cmd_path(vma_include())
     imgui = cmd_path(RUNTIME / 'third_party' / 'imgui')
     rt_inc = f'{inc} -I {cmd_path(out)} -I {vma} -I {imgui}'   # romfs_config.h, vk_mem_alloc.h (+ deps headers), imgui.h
+    streamline = os.environ.get('TOTK_STREAMLINE_SDK') if WIN else None
+    if streamline:
+        sdk_include = Path(streamline).resolve() / 'include'
+        if not (sdk_include / 'sl_dlss_g.h').is_file():
+            sys.exit(f'Streamline headers missing under {sdk_include}')
+        rt_inc += f' -I {cmd_path(sdk_include)} -DTOTK_WITH_STREAMLINE'
     libs = [f'-L {cmd_path(DEPS / "lib")}'] + (LLVM_LINK_LIBS if WIN else LINK_LIBS) if DEPS else LINK_LIBS
     # A compiler cache (sccache) may front clang: every lift rewrites the generated chunks with the same contents, so
     # the cached objects save the compile step on the next build.

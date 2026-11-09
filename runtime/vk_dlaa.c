@@ -9,6 +9,8 @@
 // layout with a set-then-get round trip before anything relies on it.
 //
 // Where DLAA runs in the frame, the jitter and the motion vectors: see the sections below.
+#include "vk_dlaa.h"
+
 #ifdef _WIN32
 #include <windows.h>
 #include <math.h>
@@ -18,9 +20,9 @@
 #include <wchar.h>
 
 #include "cfg.h"
+#include "dlssg.h"
 #include "host.h"
 #include "vk.h"
-#include "vk_dlaa.h"
 #include "vk_exec.h"
 #include "vk_rec.h"
 #include "dlaa_mv_spv.h"
@@ -246,9 +248,12 @@ static struct {
     int jit_ok, jit_used, hold;  // jitter allowed this frame / a draw used it / frames left without it
     uint64_t holds;
     // camera (vk_dlaa_draw) and motion vectors (mv_pass)
+    float camera_depth_range[2];
+    int camera_depth_minus_w;
     uint64_t cam_addr;           // this frame's scene camera block (c4 of a scene draw's vertex stage), 0: none seen
     VkBuffer camb;               // two 256-byte slots: this frame's block and last frame's
     VmaAllocation camb_mem;
+    float cpu_camera[2][16][4];
     int cam_slot, cam_prev_ok;   // the slot this frame writes / the other slot holds last frame's camera
     VkDescriptorSetLayout mv_dsl;
     VkPipelineLayout mv_layout;
@@ -269,7 +274,7 @@ static void dl_fail(const char *what, NgxResult r) {
     D.failed = 1;
 }
 
-static int image2d(uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage, VkImage *img, VmaAllocation *mem,
+static int image2d(uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage, VkImageAspectFlags aspect, VkImage *img, VmaAllocation *mem,
                    VkImageView *view) {
     const VkCtx *c = vk_ctx();
     VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f,
@@ -280,7 +285,7 @@ static int image2d(uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage, 
     if (vmaCreateImage(c->vma, &ii, &ai, img, mem, NULL) != VK_SUCCESS) return 0;
     VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = *img,
                                 .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = f,
-                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                                .subresourceRange = {aspect, 0, 1, 0, 1}};
     return vkCreateImageView(c->device, &vi, NULL, view) == VK_SUCCESS;
 }
 
@@ -312,8 +317,8 @@ static struct Size *size_for(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_
     }
     VkImageUsageFlags u = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                           VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (!image2d(ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT, u, &e->out, &e->out_mem, &e->out_view) ||
-        !image2d(w, h, VK_FORMAT_R16G16_SFLOAT, u, &e->mv, &e->mv_mem, &e->mv_view))
+    if (!image2d(ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT, u, VK_IMAGE_ASPECT_COLOR_BIT, &e->out, &e->out_mem, &e->out_view) ||
+        !image2d(w, h, VK_FORMAT_R16G16_SFLOAT, u, VK_IMAGE_ASPECT_COLOR_BIT, &e->mv, &e->mv_mem, &e->mv_view))
         return NULL;
     VkImageMemoryBarrier2 ib[2];
     VkImage im[2] = {e->out, e->mv};
@@ -382,7 +387,7 @@ static int mv_init(void) {
                                    .pCode = dlaa_mv_spv};
     VkShaderModule m = VK_NULL_HANDLE;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 2 * CAM_BYTES,
-                             .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+                             .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     if (vkCreateDescriptorSetLayout(c->device, &dci, NULL, &D.mv_dsl) != VK_SUCCESS) goto fail;
     VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
@@ -405,17 +410,151 @@ fail:
     return 0;
 }
 
+static VkTemporalFrame temporal;
+static int temporal_discontinuity = 1;
+
+static int temporal_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        enabled = rt_knob("DLSSG_HANDOFF", "0");
+        if (enabled) rt_log("DLSS-G handoff: capture enabled");
+    }
+    return enabled || (dlssg_runtime_session() && dlssg_planned_multiplier() > 1);
+}
+
+static void capture_temporal(VkCommandBuffer cb, const VkExecTarget *z, const struct Size *e,
+                             float jx, float jy, int reset) {
+    if (!temporal_enabled() || temporal.depth.image) return;
+    if (!z->img || !(z->img->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || z->format != z->img->format || z->samples > 1) {
+        static int reported;
+        if (!reported++) rt_log("DLSS-G handoff: incompatible scene depth image for snapshot copy");
+        return;
+    }
+
+    VkTemporalFrame f = {.width = e->w, .height = e->h, .jitter = {jx, jy}, .reset = reset,
+                         .current_camera_offset = (D.cam_slot ^ 1) * CAM_BYTES,
+                         .motion_scale = {1.0f / e->w, 1.0f / e->h},
+                         .depth_range = {D.camera_depth_range[0], D.camera_depth_range[1]},
+                         .depth_minus_w = D.camera_depth_minus_w};
+    memcpy(f.camera_rows[0], D.cpu_camera[D.cam_slot ^ 1], CAM_BYTES);
+    memcpy(f.camera_rows[1], D.cpu_camera[D.cam_slot], CAM_BYTES);
+    f.depth.format = z->format;
+    f.motion.format = VK_FORMAT_R16G16_SFLOAT;
+    f.depth.layout = f.motion.layout = VK_IMAGE_LAYOUT_GENERAL;
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_SAMPLED_BIT;
+    f.depth.usage = f.motion.usage = usage;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 2 * CAM_BYTES,
+                             .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    if (!image2d(f.width, f.height, f.depth.format, usage, VK_IMAGE_ASPECT_DEPTH_BIT,
+                 &f.depth.image, &f.depth.allocation, &f.depth.view) ||
+        !image2d(f.width, f.height, f.motion.format, usage, VK_IMAGE_ASPECT_COLOR_BIT,
+                 &f.motion.image, &f.motion.allocation, &f.motion.view) ||
+        vmaCreateBuffer(vk_ctx()->vma, &bi, &ai, &f.cameras, &f.camera_allocation, NULL) != VK_SUCCESS) {
+        vk_dlaa_release_temporal(&f);
+        return;
+    }
+
+    VkImageMemoryBarrier2 barriers[2];
+    const VkImage sources[] = {z->image, e->mv};
+    const VkImage copies[] = {f.depth.image, f.motion.image};
+    const VkImageAspectFlags aspects[] = {VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_COLOR_BIT};
+    for (int i = 0; i < 2; i++)
+        barriers[i] = (VkImageMemoryBarrier2){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_NONE, .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+            .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = copies[i], .subresourceRange = {aspects[i], 0, 1, 0, 1}};
+    const VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                         .imageMemoryBarrierCount = 2, .pImageMemoryBarriers = barriers};
+    full_barrier(cb);
+    vkCmdPipelineBarrier2(cb, &dependency);
+    for (int i = 0; i < 2; i++) {
+        VkImageCopy region = {.srcSubresource = {aspects[i], i ? 0 : z->level, i ? 0 : z->base_layer, 1},
+                              .dstSubresource = {aspects[i], 0, 0, 1}, .extent = {f.width, f.height, 1}};
+        vkCmdCopyImage(cb, sources[i], VK_IMAGE_LAYOUT_GENERAL, copies[i], VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    }
+    const VkBufferCopy cameras = {.size = 2 * CAM_BYTES};
+    vkCmdCopyBuffer(cb, D.camb, f.cameras, 1, &cameras);
+    // Also order reads of the original images and camera blocks before replay can reuse them.
+    full_barrier(cb);
+    static unsigned diagnostic_count;
+    if (diagnostic_count < 12 && frame_step_world_us() >= 0) {
+        f.diagnostic_id = ++diagnostic_count;
+        rt_log("DLSS-G handoff %u: recorded copies depth=%p motion=%p camera=%p %ux%u camera_offset=%u jitter=(%.3f,%.3f)",
+               f.diagnostic_id, (void *)f.depth.image, (void *)f.motion.image, (void *)f.cameras, f.width, f.height,
+               f.current_camera_offset, jx, jy);
+    }
+    temporal = f;
+}
+
+static void capture_pre_hud(VkCommandBuffer cb, const VkExecTarget *target, uint32_t w, uint32_t h) {
+    if (!temporal.depth.image || temporal.pre_hud.image || !target->img ||
+        !(target->img->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+        target->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 || target->format != target->img->format ||
+        target->samples != 1 || target->width != w || target->height != h) return;
+
+    VkTemporalImage image;
+    if (!vk_temporal_color_create(&image, target->format, w, h)) return;
+    VkImageMemoryBarrier2 barrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image.image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    const VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                         .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier};
+    vkCmdPipelineBarrier2(cb, &dependency);
+    const VkImageCopy copy = {
+        .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, target->level, target->base_layer, 1},
+        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {w, h, 1}};
+    vkCmdCopyImage(cb, target->image, VK_IMAGE_LAYOUT_GENERAL, image.image, image.layout, 1, &copy);
+    full_barrier(cb);  // order the copy before the guest begins drawing the HUD into the source
+    temporal.pre_hud_source = target->image;
+    temporal.pre_hud_eligible = 1;
+    temporal.pre_hud = image;
+    temporal.pre_hud_width = w;
+    temporal.pre_hud_height = h;
+}
+
+int vk_temporal_color_create(VkTemporalImage *image, VkFormat format, uint32_t w, uint32_t h) {
+    *image = (VkTemporalImage){.format = format, .layout = VK_IMAGE_LAYOUT_GENERAL,
+                               .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                        VK_IMAGE_USAGE_SAMPLED_BIT};
+    if (image2d(w, h, format, image->usage, VK_IMAGE_ASPECT_COLOR_BIT,
+                &image->image, &image->allocation, &image->view)) return 1;
+    vk_defer_image(image->image, image->allocation);
+    *image = (VkTemporalImage){0};
+    return 0;
+}
+
+VkTemporalFrame vk_dlaa_take_temporal(uint64_t frame_id) {
+    VkTemporalFrame f = temporal;
+    memset(&temporal, 0, sizeof temporal);
+    f.frame_id = frame_id;
+    f.pre_hud_eligible &= f.final_copy_seen && D.scaler_skipped;
+    f.reset |= temporal_discontinuity || !f.pre_hud_eligible;
+    temporal_discontinuity = !f.depth.image || !f.pre_hud_eligible;
+    return f;
+}
+
 // The pass, recorded through the recorder like the replay's own commands. 0: no camera this frame (the vectors stay
 // zero and DLSS starts a new history).
 static int mv_pass(VkCommandBuffer cb, const struct Size *e, VkImageView zv, float jx, float jy) {
     uint32_t w = e->w, h = e->h;
     VkDescriptorBufferInfo cam;
-    if (!mv_init() || !D.cam_addr || !vk_usnap_find(D.cam_addr, CAM_BYTES, 4, &cam)) {
+    const void *camera = mv_init() && D.cam_addr
+        ? vk_usnap_find_mapped(D.cam_addr, CAM_BYTES, 4, &cam) : NULL;
+    if (!camera) {
         D.mv_none++;
         D.cam_prev_ok = 0;
         return 0;
     }
     int s = D.cam_slot, had_prev = D.cam_prev_ok;
+    if (temporal_enabled()) memcpy(D.cpu_camera[s], camera, CAM_BYTES);
     VkBufferCopy bc = {cam.offset, (VkDeviceSize)s * CAM_BYTES, CAM_BYTES};
     vkCmdCopyBuffer(cb, cam.buffer, D.camb, 1, &bc);
     full_barrier(cb);
@@ -466,8 +605,11 @@ void vk_dlaa_draw(VkExec *ex) {
     const p_bind_buf *b = &ex->ubo[0][1];   // constant bank c4: the replay keeps user banks from c3 on
     const VkExecTarget *z = &ex->depth;
     if (b->size == 0x940 && b->addr && z->image && z->width >= 640 && z->format == VK_FORMAT_D32_SFLOAT &&
-        (!D.jdepth || z->image == D.jdepth))
+        (!D.jdepth || z->image == D.jdepth)) {
         D.cam_addr = b->addr;
+        D.camera_depth_minus_w = nvn_depth_minus_w();
+        memcpy(D.camera_depth_range, ex->depth_range, sizeof D.camera_depth_range);
+    }
 }
 
 // The jitter moves on right after DLAA ran, not at the present: the replay can record the next frame's scene before
@@ -532,7 +674,8 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     float jx = D.jit_used ? D.ux : 0.0f, jy = D.jit_used ? D.uy : 0.0f;
     static int no_mv = -1;
     if (no_mv < 0) no_mv = !rt_knob("DLAA_MV", "1");   // TOTK_DLAA_MV=0: zero motion (test)
-    if (no_mv || !mv_pass(cb, e, zv, jx, jy)) {
+    const int has_motion = !no_mv && mv_pass(cb, e, zv, jx, jy);
+    if (!has_motion) {
         VkClearColorValue zero = {{0, 0, 0, 0}};
         VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cb, e->mv, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
@@ -589,6 +732,7 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     p_setf(p, "FrameTimeDeltaInMsec", 16.67f);
     NgxResult r = N.evaluate(cb, e->feat, p, NULL);
     if (!NGX_OK(r)) return dl_fail("DLSS evaluation", r);
+    if (has_motion) capture_temporal(cb, z, e, jx, jy, D.reset);
     D.reset = 0;
     D.last = e, e->used = D.evals + 1;
     full_barrier(cb);
@@ -601,6 +745,8 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     vkCmdBlitImage(cb, e->out, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
     full_barrier(cb);
     ex->recorded += 4;
+    // In the DLSS scaling pass the output-sized scene is complete. The guest draws its HUD into dst next.
+    if (dst != &D.color && (w != ow || h != oh)) capture_pre_hud(cb, dst, ow, oh);
     vk_exec_draw_new_cb();   // NGX bound pipelines and descriptor sets of its own: the next draw binds everything again
     D.jdepth = z->image;
     next_jitter();
@@ -681,6 +827,7 @@ void vk_dlaa_pass(VkExec *ex) {
 }
 
 void vk_dlaa_frame(void) {
+    temporal_enabled();
     static char last_up[32], last_preset[32], last_model[32];
     const char *up = cfg_value("TOTK_UPSCALER"), *pr = cfg_value("TOTK_UPSCALER_PRESET"),
                *md = cfg_value("TOTK_DLSS_PRESET");
@@ -733,6 +880,15 @@ void vk_dlaa_frame(void) {
 // by vk_dlaa_frame: the game's scaling draw then covers DLSS's picture with the jittered scene, which shakes.
 static const uint64_t FXAA_FS[] = {0xf450003ebeb3dc52ull, 0x0a12f4bc2a9a4fbeull, 0x5c43ae18948d52cbull};
 
+void vk_dlaa_color_write(VkImage image) {
+    if (image && (image == temporal.pre_hud_source || image == temporal.final_color_image))
+        temporal.pre_hud_eligible = 0;
+}
+
+void vk_dlaa_color_unknown_write(void) {
+    if (temporal.pre_hud.image) temporal.pre_hud_eligible = 0;
+}
+
 static uint64_t spirv_hash(const GfxShader *s) {
     static struct { const GfxShader *s; uint64_t h; } tab[8192];
     uintptr_t k = ((uintptr_t)s >> 4) * 0x9E3779B97F4A7C15ull;
@@ -747,6 +903,52 @@ static uint64_t spirv_hash(const GfxShader *s) {
         }
     }
     return 0;   // table full: no skip
+}
+
+void vk_dlaa_color_draw(VkExec *ex, const GfxShader *fs, const VkPipeInfo *info) {
+    if (!temporal.pre_hud.image) return;
+    const uint64_t hash = fs ? spirv_hash(fs) : 0;
+    for (unsigned i = 0; i < ex->pass_ncolor && i < 8; ++i) {
+        const VkExecTarget *target = &ex->color[i];
+        if (target->image == temporal.final_color_image) temporal.pre_hud_eligible = 0;
+        if (target->image != temporal.pre_hud_source) continue;
+        if (temporal.final_copy_seen) temporal.pre_hud_eligible = 0;
+        // UI fragment shaders observed in the pixel-verified frame 3600. Unknown
+        // scene writes, including the load fade (220eef198260cf88), invalidate the snapshot.
+        static const uint64_t ui[] = {
+            0x680cc8a0e7e68d9cull, 0x490140e3d446c77dull, 0xb30af6a590bd6f0bull,
+            0xc6ea59b96b127a4aull, 0xd088e9cc77bca491ull, 0x323fdd72167c514dull,
+            0x697a55f5a3254869ull, 0x22f98da632891fd0ull, 0x5e8a1d2e4264a6f6ull,
+            0xe748efd90410c473ull};
+        int known = 0;
+        for (unsigned k = 0; k < sizeof ui / sizeof *ui; ++k) known |= hash == ui[k];
+        if (!known || !(ex->pipe.color.blend_en & (1u << i))) {
+            temporal.pre_hud_reject_shader = hash;
+            temporal.pre_hud_eligible = 0;
+            if (temporal.diagnostic_id)
+                rt_log("DLSS-G color: reject scene modifier %016llx", (unsigned long long)hash);
+        }
+        return;
+    }
+    if (hash != 0xe366346812b0b6a7ull || ex->pass_ncolor != 1 ||
+        ex->color[0].width != temporal.pre_hud_width || ex->color[0].height != temporal.pre_hud_height ||
+        ex->color[0].format != VK_FORMAT_R8G8B8A8_SRGB || ex->depth.image ||
+        (ex->pipe.color.blend_en & 1)) return;
+    int textures = 0, source_matches = 0;
+    for (unsigned i = 0; i < info->n_bindings; ++i) {
+        const VkPipeBinding *binding = &info->bindings[i];
+        if (binding->kind != GFX_RES_TEX || binding->stage != GFX_STAGE_FS || !binding->res) continue;
+        textures += binding->count ? binding->count : 1;
+        const unsigned slot = binding->res->slot;
+        if (slot >= 128 || binding->res->separate || (binding->res->type & 0x7ff) != 3) continue;
+        const VkTexImage *image = vk_texture_by_id(NVN_HANDLE_TEX(ex->tex[1][slot]), NULL, NULL);
+        source_matches |= image && image->image == temporal.pre_hud_source;
+    }
+    if (textures == 1 && source_matches) {
+        temporal.final_copy_seen = 1;
+        temporal.final_color_image = ex->color[0].image;
+        temporal.final_view_format = ex->color[0].format;
+    }
 }
 
 int vk_dlaa_skip_draw(VkExec *ex, const GfxShader *fs) {
@@ -792,7 +994,33 @@ void vk_dlaa_init(void) {}
 int vk_dlaa_available(void) { return 0; }
 void vk_dlaa_pass(VkExec *ex) { (void)ex; }
 void vk_dlaa_frame(void) {}
+int vk_temporal_color_create(VkTemporalImage *image, VkFormat format, uint32_t w, uint32_t h) {
+    (void)image; (void)format; (void)w; (void)h;
+    return 0;
+}
+VkTemporalFrame vk_dlaa_take_temporal(uint64_t frame_id) { return (VkTemporalFrame){.frame_id = frame_id}; }
 void vk_dlaa_draw(VkExec *ex) { (void)ex; }
+void vk_dlaa_color_draw(VkExec *ex, const GfxShader *fs, const VkPipeInfo *info) { (void)ex; (void)fs; (void)info; }
+void vk_dlaa_color_write(VkImage image) { (void)image; }
+void vk_dlaa_color_unknown_write(void) {}
 void vk_dlaa_viewport(VkExec *ex, VkViewport *v) { (void)ex, (void)v; }
 int vk_dlaa_skip_draw(VkExec *ex, const GfxShader *fs) { (void)ex, (void)fs; return 0; }
 #endif
+
+void vk_dlaa_release_temporal(VkTemporalFrame *frame) {
+    // The caller has resolved any Streamline ownership. The deferred queue covers application GPU use.
+    vk_defer_view(frame->depth.view);
+    vk_defer_view(frame->motion.view);
+    vk_defer_view(frame->pre_hud.view);
+    vk_defer_view(frame->hudless.view);
+    vk_defer_view(frame->guest_srgb.view);
+    vk_defer_view(frame->guest_backing.view);
+    vk_defer_image(frame->depth.image, frame->depth.allocation);
+    vk_defer_image(frame->motion.image, frame->motion.allocation);
+    vk_defer_image(frame->pre_hud.image, frame->pre_hud.allocation);
+    vk_defer_image(frame->hudless.image, frame->hudless.allocation);
+    vk_defer_image(frame->guest_srgb.image, frame->guest_srgb.allocation);
+    vk_defer_image(frame->guest_backing.image, frame->guest_backing.allocation);
+    vk_defer_buffer(frame->cameras, frame->camera_allocation);
+    *frame = (VkTemporalFrame){0};
+}

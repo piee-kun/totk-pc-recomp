@@ -401,20 +401,24 @@ static int init(VkCtx *c) {
     return H.ok = 1;
 }
 
-VkImage vk_hdr_encode(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, const int crop[4]) {
+static VkImage encode(VkCommandBuffer cb, unsigned slot, VkImage src, VkImageView view, VkFormat fmt,
+                      const int crop[4]) {
     VkCtx *c = vk_ctx();
     if (!H.tried) init(c);
     if (!H.ok || !img_ensure(c, &H.out, (uint32_t)crop[2], (uint32_t)crop[3], VK_FORMAT_R16G16B16A16_SFLOAT,
                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
         return VK_NULL_HANDLE;
-    slot %= SLOTS;
-    if (H.src_view[slot]) vkDestroyImageView(c->device, H.src_view[slot], NULL);
-    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = src,
-                                .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt,
-                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    if (vkCreateImageView(c->device, &vi, NULL, &H.src_view[slot]) != VK_SUCCESS) {
-        H.src_view[slot] = VK_NULL_HANDLE;
-        return VK_NULL_HANDLE;
+    if (!view) {
+        slot %= SLOTS;
+        if (H.src_view[slot]) vkDestroyImageView(c->device, H.src_view[slot], NULL);
+        VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = src,
+                                    .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt,
+                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        if (vkCreateImageView(c->device, &vi, NULL, &H.src_view[slot]) != VK_SUCCESS) {
+            H.src_view[slot] = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+        view = H.src_view[slot];
     }
     Nits n = nits();
     // an sRGB format decodes itself through the view; 8-bit UNORM holds sRGB codes the shader decodes
@@ -424,7 +428,7 @@ VkImage vk_hdr_encode(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat f
             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     barrier(cb, H.out.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, ALL, 0, CS,
             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    VkDescriptorImageInfo ii = {H.sampler, H.src_view[slot], VK_IMAGE_LAYOUT_GENERAL},
+    VkDescriptorImageInfo ii = {H.sampler, view, VK_IMAGE_LAYOUT_GENERAL},
                           oi = {VK_NULL_HANDLE, H.out.view, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet w[2] = {
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
@@ -441,6 +445,14 @@ VkImage vk_hdr_encode(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat f
     barrier(cb, H.out.img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, ALL,
             VK_ACCESS_2_MEMORY_READ_BIT);
     return H.out.img;
+}
+
+VkImage vk_hdr_encode(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, const int crop[4]) {
+    return encode(cb, slot, src, VK_NULL_HANDLE, fmt, crop);
+}
+
+VkImage vk_hdr_encode_view(VkCommandBuffer cb, VkImage src, VkImageView view, VkFormat fmt, const int crop[4]) {
+    return encode(cb, 0, src, view, fmt, crop);
 }
 
 // The in-game menu's target: an RGBA8 image of the swapchain's size in COLOR_ATTACHMENT_OPTIMAL (its old content

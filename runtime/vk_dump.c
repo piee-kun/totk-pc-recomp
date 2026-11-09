@@ -21,6 +21,7 @@
 // TOTK_DUMP_UBO=<n>: each listed pipeline also prints the first n vec4 of its user uniform blocks (c3 and up; 1 means 16,
 // the cap is 4096), read from guest memory when the entry is listed. A block the submission rewrites with UpdateUniformBuffer shows its value from
 // before the submission (vk_exec_draw.c upd_note).
+// TOTK_DUMP_COLOR_SIZE=<w>x<h>: copy only color attachments of this size. The pass log still includes all passes.
 // TOTK_DUMP_SKIP_RUNS=1: a render pass with the same targets as the render pass before it is logged but not copied
 // (the terrain decals draw one pass each into the G-buffer and would use up both caps).
 #include <math.h>
@@ -44,6 +45,7 @@
 #define TEX2D_CAP (1u << 20)        // texels of a sampled 2D texture that is dumped
 
 int vk_dump_armed;
+static uint64_t dump_world_offset;
 static uint64_t dump_frame, log_from;   // log_from: TOTK_DUMP_LOG, first frame logged to passes.txt without images
 static char dir[400];
 static FILE *passes_f, *images_f;
@@ -52,6 +54,7 @@ static int skip_runs, dump_ubo;        // TOTK_DUMP_SKIP_RUNS, TOTK_DUMP_UBO (ve
 static uint32_t want_tex[16][2];       // TOTK_DUMP_TEX: slot id and 0, or width and height
 static int nwant_tex;
 static uint64_t last_targets;          // targets_sig of the last render pass; 0 after a dispatch
+static unsigned color_width, color_height;
 static const char *pass_skip;          // why the current pass copies nothing, or NULL
 static volatile int64_t png_bytes, inflight;
 static PlatMutex rec_lock = PLAT_MUTEX_INIT, img_lock = PLAT_MUTEX_INIT;
@@ -290,6 +293,8 @@ static const char *copy_region(VkExec *ex, VkImage image, VkFormat vf, VkImageAs
                                const char *name) {
     const Fmt *f = fmt_of(vf);
     if (!f) return "format not decoded";
+    for (int i = 0; i < ex->nfbl; i++)
+        if (image == ex->fbl_img[i]) return "attachment feedback layout";
     if (__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1 != dump_frame && (uint64_t)w * h * d > 65536)
         return "logged frame, large image";
     if (aspect & VK_IMAGE_ASPECT_DEPTH_BIT) aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -703,7 +708,9 @@ static void target_line(VkExec *ex, const VkExecTarget *t, const char *tag, int 
     uint32_t tw = t->tex->d.width >> t->level ? t->tex->d.width >> t->level : 1;
     uint32_t th = t->tex->d.height >> t->level ? t->tex->d.height >> t->level : 1;
     (void)n;
-    const char *why = pass_skip ? pass_skip : t->samples > 1 ? "multisampled" :
+    const int filtered = color_width && (t->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+                                         tw != color_width || th != color_height);
+    const char *why = filtered ? "outside color filter" : pass_skip ? pass_skip : t->samples > 1 ? "multisampled" :
                       t->blocks ? copy_region(ex, t->image, t->format, t->aspect, t->level, t->is3d ? 0 : t->base_layer,
                                               t->is3d ? t->base_layer : 0, (VkExtent3D){tw, th, 1}, t->width,
                                               t->height, 1, name) :
@@ -753,7 +760,7 @@ void vk_dump_pass_end(VkExec *ex) {
         free(ents[i].text);
     }
     if (ents_over) fprintf(passes_f, "  ... %d more draws with other pipeline/texture sets\n", ents_over);
-    if (!pass_skip) flush_luts(ex, n);
+    if (!pass_skip && !color_width) flush_luts(ex, n);
     else nluts = 0;
     buf_snap(ex, n);
     fflush(passes_f);
@@ -775,7 +782,7 @@ void vk_dump_dispatch(VkExec *ex, const GfxShader *cs, VkPipeline p, const VkPip
             d->z, (unsigned long long)shader_hash(cs), (unsigned long long)(ex->prog ? ex->prog->serial : 0),
             (unsigned long long)d->caller, (unsigned long long)ex->fence, b.s ? b.s : "");
     free(b.s);
-    for (uint32_t i = 0; i < info->n_bindings && !pass_skip; i++) {   // storage images the dispatch writes
+    for (uint32_t i = 0; i < info->n_bindings && !pass_skip && !color_width; i++) {   // storage images the dispatch writes
         const VkPipeBinding *bd = &info->bindings[i];
         if (!bd->res || bd->kind != GFX_RES_IMG || !(bd->res->flags & 4) || bd->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
             continue;
@@ -800,7 +807,7 @@ void vk_dump_dispatch(VkExec *ex, const GfxShader *cs, VkPipeline p, const VkPip
         fprintf(passes_f, "  writes img slot %d level %u layer %u depth %u -> %s.png%s%s\n", bd->res->slot, lv, layer,
                 dd, name, why ? " skipped: " : "", why ? why : "");
     }
-    if (!pass_skip) flush_luts(ex, n);
+    if (!pass_skip && !color_width) flush_luts(ex, n);
     else nluts = 0;
     buf_snap(ex, n);
     fflush(passes_f);
@@ -864,11 +871,19 @@ static void make_dirs(char *path) { plat_file_mkdir_p(path); }
 
 void vk_dump_init(void) {
     const char *e = cfg_get("TOTK_DUMP");
-    if (!e || !*e || !(dump_frame = strtoull(e, NULL, 10))) return;
+    if (!e || !*e) return;
+    if (!strncmp(e, "world+", 6)) {
+        dump_world_offset = strtoull(e + 6, NULL, 10);
+        if (!dump_world_offset) return;
+        dump_frame = UINT64_MAX;
+    } else if (!(dump_frame = strtoull(e, NULL, 10))) return;
     const char *lf = cfg_get("TOTK_DUMP_LOG");
     if (lf && *lf) log_from = strtoull(lf, NULL, 10);
     const char *sr = cfg_get("TOTK_DUMP_SKIP_RUNS");
     skip_runs = sr && *sr && *sr != '0';
+    const char *cs = cfg_get("TOTK_DUMP_COLOR_SIZE");
+    if (cs && (sscanf(cs, "%ux%u", &color_width, &color_height) != 2 || !color_height))
+        color_width = color_height = 0;
     const char *du = cfg_get("TOTK_DUMP_UBO");
     dump_ubo = du && *du ? atoi(du) : 0;
     if (dump_ubo == 1) dump_ubo = 16;
@@ -906,7 +921,13 @@ void vk_dump_init(void) {
     rt_log("vk_dump: frame %llu goes to %s", (unsigned long long)dump_frame, dir);
 }
 
+uint64_t vk_dump_frame(void) { return dump_frame; }
+
 void vk_dump_present(uint64_t frame) {
+    if (dump_world_offset && dump_frame == UINT64_MAX && frame_step_world_us() >= 0) {
+        dump_frame = frame + dump_world_offset;
+        rt_log("vk_dump: loaded-game frame %llu goes to %s", (unsigned long long)dump_frame, dir);
+    }
     if (frame != dump_frame) return;
     plat_mutex_lock(&rec_lock);
     finished = 1;

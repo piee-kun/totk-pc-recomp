@@ -796,10 +796,8 @@ static void overlay_init(void) {
     // With prompts = xbox, the Xbox prompts' folder for the pad layout in its place (input_prompts_folder): the same
     // patches with Xbox button icons (make_romfs_patches.py --prompts). The game reads the archives once at boot, so
     // the prompts stay until restart even though the layout itself changes live. Each folder replaces romfs-patches as
-    // a whole and the setup builds no folder of another shape with Xbox prompts, so a game resolution that is not 16:9
-    // keeps the Switch prompts. So does a RomFS mod (the TOTK_ROMFS_MODS manifest or a player mod) that replaces one of
-    // the prompts' fonts: romfs-patches loads in their place, so the mod's file is not served beside prompts files made
-    // for the game's own. A mod's resource size table is no clash: restbl_overlay merges it with the prompts' one.
+    // a whole. A wide layout can use a matching combined keyboard overlay when one has been prepared.
+    // A RomFS mod that clashes with the prompts falls back to the base layout. The resource size table is merged.
     char def[2100], path[2100];
     const char *patches = cfg_get("TOTK_ROMFS_PATCHES"), *mods = cfg_get("TOTK_ROMFS_MODS");
     int wide = 0;
@@ -824,27 +822,33 @@ static void overlay_init(void) {
             plat_file_exists(path);
     }
     prompts_folders[folder].name = input_prompts_folder(PROMPTS_KEYBOARD, NULL);
+    char keyboard[64];
+    if (wide)
+        snprintf(keyboard, sizeof keyboard, "%s-%ux%u", prompts_folders[folder].name, out[0], out[1]);
+    else
+        snprintf(keyboard, sizeof keyboard, "%s", prompts_folders[folder].name);
     prompts_folders[folder].ready =
-        snprintf(path, sizeof path, "%s/%s/manifest.tsv", index_dir, prompts_folders[folder].name) < (int)sizeof path &&
+        snprintf(path, sizeof path, "%s/%s/manifest.tsv", index_dir, keyboard) < (int)sizeof path &&
         plat_file_exists(path);
     const char *layout = cfg_value("TOTK_PAD_LAYOUT");
     int style = input_prompts_pick(cfg_get("TOTK_PROMPTS"), layout);
     prompts_wanted = input_prompts_folder(style, layout);
-    prompts_off = !prompts_wanted                         ? ROMFS_PROMPTS_OK
-                  : wide                                  ? ROMFS_PROMPTS_SHAPE
-                  : patches                               ? ROMFS_PROMPTS_PATCHES
+    prompts_off = !prompts_wanted                          ? ROMFS_PROMPTS_OK
+                  : wide && style != PROMPTS_KEYBOARD     ? ROMFS_PROMPTS_SHAPE
+                  : patches && !wide                      ? ROMFS_PROMPTS_PATCHES
                   : !romfs_prompts_ready(prompts_wanted)  ? ROMFS_PROMPTS_MISSING
-                                                          : ROMFS_PROMPTS_OK;
+                                                           : ROMFS_PROMPTS_OK;
     restbl_find();
     size_t first = noverlay;
     if (prompts_wanted && prompts_off == ROMFS_PROMPTS_OK) {
-        snprintf(path, sizeof path, "%s/%s", index_dir, prompts_wanted);   // fits: its manifest path did
+        snprintf(path, sizeof path, "%s/%s", index_dir,
+                 style == PROMPTS_KEYBOARD ? keyboard : prompts_wanted);   // fits: its manifest path did
         if (overlay_load(path, 1, 0)) {
             prompts_loaded = prompts_wanted;
             rt_log("RomFS overlay: %s button prompts (%s)", input_prompts_style(style), path);
         } else {
             prompts_off = ROMFS_PROMPTS_FAILED;
-            rt_log("RomFS overlay: %s failed its check (run the setup again); romfs-patches loads instead", path);
+            rt_log("RomFS overlay: %s failed its check (run the setup again); using the base layout", path);
         }
     } else if (prompts_wanted) {
         rt_log("RomFS overlay: prompts = %s, but %s; the game's own prompts stay", input_prompts_style(style),
@@ -858,7 +862,7 @@ static void overlay_init(void) {
                    plat_file_exists(plain);
     if (plain_ok) plain[strlen(plain) - strlen("/manifest.tsv")] = 0;
     if (!patches && !prompts_loaded && plain_ok) patches = plain;
-    if (patches && *patches && strcmp(patches, "0")) overlay_load(patches, 0, 0);
+    if (!prompts_loaded && patches && *patches && strcmp(patches, "0")) overlay_load(patches, 0, 0);
     size_t mods_first = noverlay;
     if (mods && *mods && strcmp(mods, "0")) overlay_load(mods, 0, 1);
     mods_overlay_init();
@@ -869,7 +873,8 @@ static void overlay_init(void) {
         overlay_drop(first, prompts_end);
         prompts_loaded = NULL;
         prompts_off = ROMFS_PROMPTS_MODS;
-        if (plain_ok) overlay_load(plain, 0, 0);
+        if (wide) overlay_load(patches, 0, 0);
+        else if (plain_ok) overlay_load(plain, 0, 0);
     }
     restbl_collect();
     overlay_contest();

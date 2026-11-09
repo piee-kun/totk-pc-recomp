@@ -25,9 +25,11 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "dlssg.h"
 #include "host.h"
 #include "platform/platform.h"
 #include "sha256.h"
+#include "vk.h"
 
 #define MAX_MODULES 16
 
@@ -431,6 +433,9 @@ static int selftest(void) {
     mem_kernel_free(k1, 0x200);
     CHECK(mem_kernel_alloc(0x200, 16) == k1, "a freed kernel-region block is not reused");
     check_memory();
+    CHECK(vk_present_retirement_selftest(), "DLSS-G input retirement ordering");
+    CHECK(dlssg_policy_selftest(), "DLSS-G ratio limits and Auto stabilization");
+    CHECK(dlssg_lifecycle_selftest(), "DLSS-G activation, delayed retirement and recovery ordering");
 
     float used, total, proc;
     plat_mem_info(&used, &total, &proc);
@@ -443,7 +448,7 @@ static int usage(const char *argv0) {
     fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR] [--profile DIR] [--selftest | --probe-loader | "
                     "--probe-cfg | --probe-dpi | --probe-mods | --probe-kernel | --probe-ipc | --probe-services | --probe-fs | --probe-gfx-abi | "
                     "--probe-nvn | --probe-nvn-tex | --probe-window | --probe-shader | --probe-vkmem | "
-                    "--probe-vkexec | --probe-astc | --probe-movie | --prepare-shaders | --warm-shaders | --boot |--seconds S [--shot PNG]]\n", argv0);
+                    "--probe-vkexec | --probe-astc | --probe-movie | --prepare-shaders | --warm-shaders | --boot |--seconds S [--shot PNG] [--dlssg=off]]\n", argv0);
     return 2;
 }
 
@@ -499,7 +504,7 @@ int main(int argc, char **argv) {
         rt_logf("TOTK_GPU must be null or vulkan, not '%s'\n", cfg.gpu);
         return 2;
     }
-    const char *mode = NULL;
+    const char *mode = NULL, *requested_dlssg = NULL;
     for (int i = 1; i < argc; i++) {
         const char **path = !strcmp(argv[i], "--exefs") ? &cfg.exefs : !strcmp(argv[i], "--romfs") ? &cfg.romfs
                           : !strcmp(argv[i], "--profile") ? &cfg.profile : NULL;
@@ -515,6 +520,16 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--shot")) {
             if (++i == argc) return usage(argv[0]);
             cfg.shot = argv[i];
+        } else if (!strncmp(argv[i], "--dlssg=", 8)) {
+            requested_dlssg = argv[i] + 8;
+            if (!dlssg_valid_mode(requested_dlssg)) {
+                fprintf(stderr, "--dlssg requires off, auto, or a multiplier from 2 through 6\n");
+                return 2;
+            }
+            if (strcmp(requested_dlssg, "off") && !dlssg_activation_available()) {
+                fprintf(stderr, "%s\n", dlssg_unavailable_reason());
+                return 2;
+            }
         } else if (!mode && !strncmp(argv[i], "--", 2)) {
             mode = argv[i];
         } else {
@@ -525,6 +540,19 @@ int main(int argc, char **argv) {
     if (cfg.seconds && mode) return usage(argv[0]);
     log_open(!mode);
     if (!mode) {
+        if (requested_dlssg && dlssg_activation_available()) cfg_set("TOTK_DLSSG", requested_dlssg);
+        if (!dlssg_activation_available() && !requested_dlssg && strcmp(cfg_value("TOTK_DLSSG"), "off"))
+            fprintf(stderr, "DLSS Frame Generation is Off. %s\n", dlssg_unavailable_reason());
+        if (dlssg_activation_available()) {
+            if (!dlssg_start_runtime(requested_dlssg)) {
+                fprintf(stderr, "DLSS-G runtime initialization failed\n");
+                return 1;
+            }
+        } else if (rt_knob("DLSSG_TAG_DIAGNOSTICS", "0") &&
+                   (!rt_knob("DLSSG_HANDOFF", "0") || !dlssg_start_tag_diagnostics())) {
+            fprintf(stderr, "DLSS-G tag diagnostics require the signed Streamline runtime and TOTK_DLSSG_HANDOFF=1\n");
+            return 1;
+        }
         cfg.boot = cfg.seconds > 0;   // --seconds starts the game like --boot, with its checkpoints
         rt_boot();
         return 0;
@@ -544,11 +572,21 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "--probe-nvn")) return probe_nvn();
     if (!strcmp(mode, "--probe-nvn-tex")) return probe_nvn_tex();
     if (!strcmp(mode, "--probe-window")) return probe_window();
+    if (!strcmp(mode, "--probe-dlssg-window")) {
+        // The default reproduces the proxy pacer path. Diagnostics exercise Streamline with the pacer unloaded.
+        if (rt_knob("DLSSG_TAG_DIAGNOSTICS", "0") ? !dlssg_start_tag_diagnostics() : !dlssg_probe_start())
+            return 1;
+        int result = probe_window();
+        vk_shutdown();
+        dlssg_shutdown();
+        return result;
+    }
     if (!strcmp(mode, "--probe-shader")) return probe_shader();
     if (!strcmp(mode, "--probe-vkmem")) return probe_vkmem();
     if (!strcmp(mode, "--probe-vkexec")) return probe_vkexec();
     if (!strcmp(mode, "--probe-astc")) return probe_astc();
     if (!strcmp(mode, "--probe-vkdevice")) return probe_vkdevice();
+    if (!strcmp(mode, "--probe-dlssg")) return probe_dlssg();
     if (!strcmp(mode, "--probe-movie")) return probe_movie();
     if (!strcmp(mode, "--prepare-shaders")) return vk_pipeline_prepare_shaders();
     if (!strcmp(mode, "--warm-shaders")) return vk_pipeline_warm_shaders();

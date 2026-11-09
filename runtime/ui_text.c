@@ -140,6 +140,8 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_UPSCALE_PRESET_DESC] = "Picks the 3D render scale for the upscaler (DLSS or AMD FSR): Quality 67 %, Balanced 58 %, "
                                     "Performance 50 %, Ultra Performance 33 %, Native 100 %. It sets the DLSS mode and the 3D render "
                                     "scale together. Takes effect after a restart.",
+    [UI_MENU_DLSSG] = "NVIDIA DLSS Frame Generation",
+    [UI_MENU_DLSSG_DESC] = "Selects NVIDIA Frame Generation. Active modes require a supported and validated NVIDIA Vulkan runtime.",
     [UI_MENU_DLSS_MODEL] = "DLSS model",
     [UI_MENU_DLSS_MODEL_DESC] = "Selects the neural model generation and preset. DLSS 4 (Preset K / J) is tuned for "
                                 "Native / Quality / Balanced; DLSS 4.5 (Preset M / L) is tuned for Performance (50 %) "

@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "dlssg.h"
 #include "cheats.h"
 #include "fs.h"
 #include "gfx.h"
@@ -308,6 +309,13 @@ void rt_frame_presented(const tex_t *t, uint64_t n) {
     fs_save_flush();
     vk_pipeline_save();   // no-op without the Vulkan back end
     prof_write();
+    if (dlssg_tag_diagnostics()) {
+        // The timed boot exit leaves guest allocations to process teardown. Release the
+        // interposed swapchain and shut down Streamline before Windows unloads the DLLs.
+        vk_present_drain();
+        gfx_window_release_vk();
+        dlssg_shutdown();
+    }
     fflush(stderr);
     plat_exit(0);
 }

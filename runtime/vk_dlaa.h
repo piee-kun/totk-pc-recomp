@@ -16,9 +16,48 @@ int vk_dlaa_available(void);
 typedef struct VkExec VkExec;
 void vk_dlaa_pass(VkExec *ex);
 void vk_dlaa_frame(void);
+
+// Private, GPU-owned copies from a single upscaler evaluation. Ownership moves into PresentJob.
+typedef struct {
+    VkImage image;
+    VkImageView view;
+    VmaAllocation allocation;
+    VkFormat format;
+    VkImageLayout layout;
+    VkImageUsageFlags usage;
+} VkTemporalImage;
+
+typedef struct VkTemporalFrame {
+    VkTemporalImage depth, motion;
+    VkImage pre_hud_source;  // identity of the guest target, never dereferenced by presentation
+    VkTemporalImage pre_hud, guest_srgb, guest_backing, hudless;  // guest pre-HUD scene and candidate final swapchain color
+    uint32_t hudless_width, hudless_height;
+    int hudless_eligible;
+    int pre_hud_eligible, final_copy_seen;
+    uint64_t pre_hud_reject_shader;
+    VkImage final_color_image;
+    VkFormat final_view_format;
+    uint32_t pre_hud_width, pre_hud_height;
+    VkBuffer cameras;   // two guest c4 blocks: current and previous, each 256 bytes
+    VmaAllocation camera_allocation;
+    uint32_t width, height, current_camera_offset;
+    float camera_rows[2][16][4];  // immutable c4 blocks, current first, then previous
+    float jitter[2], motion_scale[2], depth_range[2];
+    int depth_minus_w;
+    int reset;          // NGX history reset, including a change of render target or size
+    unsigned diagnostic_id;
+    uint64_t frame_id;  // application frame index for a future Streamline frame token
+} VkTemporalFrame;
+
+int vk_temporal_color_create(VkTemporalImage *image, VkFormat format, uint32_t w, uint32_t h);
+VkTemporalFrame vk_dlaa_take_temporal(uint64_t frame_id);
+void vk_dlaa_release_temporal(VkTemporalFrame *frame);
 // vk_exec_draw.c, each draw before its fixed state is recorded: notes the scene camera block (vk_dlaa_draw), and moves
 // the viewport of the scene's draws by the frame's jitter (vk_dlaa_viewport, when the viewport is recorded).
 void vk_dlaa_draw(VkExec *ex);
+void vk_dlaa_color_draw(VkExec *ex, const GfxShader *fs, const VkPipeInfo *info);
+void vk_dlaa_color_write(VkImage image);
+void vk_dlaa_color_unknown_write(void);
 void vk_dlaa_viewport(VkExec *ex, VkViewport *v);
 // vk_exec_draw.c, once a draw's fragment shader is known: 1 skips the draw (the game's FXAA while TOTK_FXAA is 0, its
 // scaling draw when DLSS wrote the scaled picture).

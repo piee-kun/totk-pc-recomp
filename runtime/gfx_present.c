@@ -18,6 +18,8 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "dlssg.h"
+#include "vk_dlaa.h"
 #include "flight.h"
 #include "fs.h"
 #include "gfx.h"
@@ -130,6 +132,8 @@ static VmaAllocation g_cap_alloc;
 static uint8_t *g_cap_ptr;
 static VkDeviceSize g_cap_size;
 static int g_cap_w, g_cap_h, g_cap_valid;
+static uint64_t g_flip_frame;
+static void *g_flip_token;
 static int g_flip_on;            // vk_present_blit submitted the blit of swapchain image g_flip_idx; vk_present_flip presents it
 static uint32_t g_flip_idx;
 
@@ -251,55 +255,30 @@ static void window_settings_live(void) {
 static const char *g_present_got = "";   // the TOTK_VK_PRESENT value of the mode the swapchain got; "" before one
 
 // ---- NVIDIA Reflex Low Latency (VK_NV_low_latency2)
-typedef struct {
-    VkStructureType sType;
-    const void *pNext;
-    VkBool32 lowLatencyMode;
-    VkBool32 lowLatencyBoost;
-    uint32_t minimumIntervalUs;
-} ReflexModeInfoNV;
-
-typedef struct {
-    VkStructureType sType;
-    const void *pNext;
-    VkSemaphore sleepSemaphore;
-    uint64_t value;
-} ReflexSleepInfoNV;
-
-typedef struct {
-    VkStructureType sType;
-    const void *pNext;
-    uint64_t presentID;
-    int marker;
-} ReflexMarkerInfoNV;
-
-typedef struct {
-    VkStructureType sType;
-    const void *pNext;
-    uint32_t presentIDCount;
-    const uint64_t *pPresentIDs;
-} PresentIdKHR;
-
-typedef VkResult(VKAPI_PTR *ReflexSetModeFn)(VkDevice, VkSwapchainKHR, const ReflexModeInfoNV *);
-typedef VkResult(VKAPI_PTR *ReflexSleepFn)(VkDevice, VkSwapchainKHR, const ReflexSleepInfoNV *);
-typedef void(VKAPI_PTR *ReflexMarkerFn)(VkDevice, VkSwapchainKHR, const ReflexMarkerInfoNV *);
-
-static ReflexSetModeFn g_reflex_set_mode;
-static ReflexSleepFn g_reflex_sleep;
-static ReflexMarkerFn g_reflex_marker;
+static PFN_vkSetLatencySleepModeNV g_reflex_set_mode;
+static PFN_vkLatencySleepNV g_reflex_sleep;
+static PFN_vkSetLatencyMarkerNV g_reflex_marker;
+// Serialize host use of a swapchain handle independently of render recording and queue submission.
+static PlatRMutex g_swapchain_calls;
+static PlatMutex g_reflex_wait = PLAT_MUTEX_INIT;
 static VkSemaphore g_reflex_sem;
 static uint64_t g_reflex_val;
 static uint64_t g_reflex_present_id = 1;
 static int g_reflex_mode = -1;   // 0=off, 1=on, 2=boost
 static uint32_t g_reflex_min_us = 1;
 
-static void reflex_apply_locked(void) {
+static void reflex_apply_impl(void) {
+    if (dlssg_runtime_session()) {
+        if (!dlssg_reflex_preference(cfg_value("TOTK_REFLEX")))
+            rt_fatal("DLSS-G: Streamline Reflex configuration failed");
+        return;
+    }
     VkCtx *c = vk_ctx();
     if (!c || !c->has_nv_reflex || !g_sc) return;
     if (!g_reflex_set_mode) {
-        g_reflex_set_mode = (ReflexSetModeFn)vkGetDeviceProcAddr(c->device, "vkSetLatencySleepModeNV");
-        g_reflex_sleep = (ReflexSleepFn)vkGetDeviceProcAddr(c->device, "vkLatencySleepNV");
-        g_reflex_marker = (ReflexMarkerFn)vkGetDeviceProcAddr(c->device, "vkSetLatencyMarkerNV");
+        g_reflex_set_mode = (PFN_vkSetLatencySleepModeNV)vkGetDeviceProcAddr(c->device, "vkSetLatencySleepModeNV");
+        g_reflex_sleep = (PFN_vkLatencySleepNV)vkGetDeviceProcAddr(c->device, "vkLatencySleepNV");
+        g_reflex_marker = (PFN_vkSetLatencyMarkerNV)vkGetDeviceProcAddr(c->device, "vkSetLatencyMarkerNV");
     }
     if (!g_reflex_set_mode) return;
     if (!g_reflex_sem) {
@@ -310,37 +289,69 @@ static void reflex_apply_locked(void) {
         g_reflex_val = 0;
     }
     const char *m = cfg_value("TOTK_REFLEX");
-    int mode = !strcmp(m, "boost") ? 2 : !strcmp(m, "on") ? 1 : 0;
+    int mode = dlssg_tag_diagnostics() ? 0 : !strcmp(m, "boost") ? 2 : !strcmp(m, "on") ? 1 : 0;
     double hz = frame_step_limit_hz();
     uint32_t min_us = hz > 0 ? (uint32_t)(1000000.0 / hz + 0.5) : 0;
     if (mode == g_reflex_mode && min_us == g_reflex_min_us) return;
     g_reflex_mode = mode;
     g_reflex_min_us = min_us;
-    ReflexModeInfoNV mi = {.sType = (VkStructureType)1000505000, .lowLatencyMode = mode > 0 ? VK_TRUE : VK_FALSE,
+    VkLatencySleepModeInfoNV mi = {.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV, .lowLatencyMode = mode > 0 ? VK_TRUE : VK_FALSE,
                            .lowLatencyBoost = mode == 2 ? VK_TRUE : VK_FALSE, .minimumIntervalUs = min_us};
     VkResult r = g_reflex_set_mode(c->device, g_sc, &mi);
     vk_upscaler_log("REFLEX: NVIDIA Reflex Low Latency -> %s (minInterval=%u us, VK_NV_low_latency2=%s)",
                     mode == 2 ? "ON + BOOST" : mode == 1 ? "ON" : "OFF", min_us, r == VK_SUCCESS ? "OK" : "ERR");
 }
 
+static void reflex_apply_locked(void) {
+    plat_rmutex_lock(&g_swapchain_calls);
+    reflex_apply_impl();
+    plat_rmutex_unlock(&g_swapchain_calls);
+}
+
 void vk_reflex_marker(int marker) {
+    plat_rmutex_lock(&g_swapchain_calls);
     VkCtx *c = vk_ctx();
-    if (!c || !c->has_nv_reflex || !g_reflex_marker || g_reflex_mode <= 0 || !g_sc) return;
-    uint64_t pid = __atomic_load_n(&g_reflex_present_id, __ATOMIC_RELAXED);
-    ReflexMarkerInfoNV mi = {.sType = (VkStructureType)1000505003, .presentID = pid, .marker = marker};
-    g_reflex_marker(c->device, g_sc, &mi);
+    if (c && c->has_nv_reflex && g_reflex_marker && g_reflex_mode > 0 && g_sc) {
+        uint64_t pid = __atomic_load_n(&g_reflex_present_id, __ATOMIC_RELAXED);
+        VkSetLatencyMarkerInfoNV mi = {.sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV,
+                                       .presentID = pid, .marker = marker};
+        g_reflex_marker(c->device, g_sc, &mi);
+    }
+    plat_rmutex_unlock(&g_swapchain_calls);
 }
 
 void vk_reflex_sleep(void) {
+    // Keep the semaphore and device alive across the wait without holding the swapchain lock.
+    plat_mutex_lock(&g_reflex_wait);
+    plat_rmutex_lock(&g_swapchain_calls);
     VkCtx *c = vk_ctx();
-    if (!c || !c->has_nv_reflex || !g_reflex_sleep || !g_reflex_sem || g_reflex_mode <= 0 || !g_sc) return;
-    uint64_t val = __atomic_add_fetch(&g_reflex_val, 1, __ATOMIC_RELAXED);
-    ReflexSleepInfoNV si = {.sType = (VkStructureType)1000505001, .sleepSemaphore = g_reflex_sem, .value = val};
-    if (g_reflex_sleep(c->device, g_sc, &si) == VK_SUCCESS) {
-        VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
-                                  .pSemaphores = &g_reflex_sem, .pValues = &val};
-        vkWaitSemaphores(c->device, &wi, 50000000ull);
+    VkDevice device = VK_NULL_HANDLE;
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    uint64_t value = 0;
+    if (c && c->has_nv_reflex && g_reflex_sleep && g_reflex_sem && g_reflex_mode > 0 && g_sc) {
+        value = ++g_reflex_val;
+        VkLatencySleepInfoNV si = {.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV,
+                                   .signalSemaphore = g_reflex_sem, .value = value};
+        if (g_reflex_sleep(c->device, g_sc, &si) == VK_SUCCESS) {
+            device = c->device;
+            semaphore = g_reflex_sem;
+        }
     }
+    plat_rmutex_unlock(&g_swapchain_calls);
+    if (semaphore) {
+        VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
+                                  .pSemaphores = &semaphore, .pValues = &value};
+        vkWaitSemaphores(device, &wi, 50000000ull);
+    }
+    plat_mutex_unlock(&g_reflex_wait);
+}
+
+static VkResult acquire_swapchain_image(VkDevice device, VkSemaphore semaphore, uint32_t *index) {
+    plat_rmutex_lock(&g_swapchain_calls);
+    VkResult r = dlssg_present_dispatch()->acquire_next_image(device, g_sc, 1000000000ull,
+                                                             semaphore, VK_NULL_HANDLE, index);
+    plat_rmutex_unlock(&g_swapchain_calls);
+    return r;
 }
 
 static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
@@ -366,22 +377,195 @@ static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
 
 const char *gfx_window_present_mode(void) { return __atomic_load_n(&g_present_got, __ATOMIC_ACQUIRE); }
 
+typedef struct {
+    VkTemporalFrame frame;  // frame_id is the verified token index. Streamline owns and recycles the token object.
+    uint64_t gpu_value;
+    DlssgCompletion completion;
+} InputRetirement;
+
+#define INPUT_RETIRE_CAP 16
+// Guarded by g_pl, which also protects the swapchain and the borrowed completion semaphore.
+static InputRetirement input_retire[INPUT_RETIRE_CAP];
+static unsigned input_head, input_count;
+
+static int new_input_completion(DlssgCompletion before, DlssgCompletion after) {
+    // A semaphore replacement during a single present cannot establish a baseline.
+    return after.semaphore && (!before.semaphore || before.semaphore == after.semaphore) &&
+           after.value > before.value;
+}
+
+static VkResult input_ready(const InputRetirement *pending, int wait) {
+    VkCtx *c = vk_ctx();
+    const VkSemaphore semaphores[] = {c->timeline, pending->completion.semaphore};
+    const uint64_t values[] = {pending->gpu_value, pending->completion.value};
+    const VkSemaphoreWaitInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                                      .semaphoreCount = 2, .pSemaphores = semaphores, .pValues = values};
+    return vkWaitSemaphores(c->device, &info, wait ? 5000000000ull : 0);
+}
+
+static void collect_inputs(int drain) {
+    while (input_count) {
+        InputRetirement *pending = &input_retire[input_head];
+        const int wait = drain || input_count == INPUT_RETIRE_CAP;
+        const VkResult result = input_ready(pending, wait);
+        if (result == VK_TIMEOUT && !wait) return;
+        if (result != VK_SUCCESS)
+            rt_fatal("DLSS-G: input retirement failed for frame %llu (%d)",
+                     (unsigned long long)pending->frame.frame_id, (int)result);
+        if (pending->frame.diagnostic_id)
+            rt_log("DLSS-G retirement: frame %llu reached app %llu and Streamline %llu",
+                   (unsigned long long)pending->frame.frame_id, (unsigned long long)pending->gpu_value,
+                   (unsigned long long)pending->completion.value);
+        vk_dlaa_release_temporal(&pending->frame);
+        input_head = (input_head + 1) % INPUT_RETIRE_CAP;
+        input_count--;
+    }
+}
+
+static void retain_inputs(VkTemporalFrame *frame, uint64_t gpu_value, DlssgCompletion completion) {
+    const unsigned tail = (input_head + input_count) % INPUT_RETIRE_CAP;
+    input_retire[tail] = (InputRetirement){*frame, gpu_value, completion};
+    input_count++;
+    *frame = (VkTemporalFrame){0};
+}
+
+void vk_present_drain_inputs(void) {
+    plat_rmutex_lock(&g_pl);
+    collect_inputs(1);
+    plat_rmutex_unlock(&g_pl);
+}
+
+int vk_present_retirement_selftest(void) {
+    const VkSemaphore a = (VkSemaphore)(uintptr_t)1, b = (VkSemaphore)(uintptr_t)2;
+    return new_input_completion((DlssgCompletion){0}, (DlssgCompletion){a, 3}) &&
+           new_input_completion((DlssgCompletion){a, 3}, (DlssgCompletion){a, 4}) &&
+           !new_input_completion((DlssgCompletion){a, 3}, (DlssgCompletion){a, 3}) &&
+           !new_input_completion((DlssgCompletion){a, 3}, (DlssgCompletion){a, 2}) &&
+           !new_input_completion((DlssgCompletion){a, 3}, (DlssgCompletion){b, 4}) &&
+           !new_input_completion((DlssgCompletion){a, 3}, (DlssgCompletion){0});
+}
+
+int vk_present_retirement_probe(void) {
+    VkCtx *c = vk_ctx();
+    VkSemaphoreTypeCreateInfo type = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+    const VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type};
+    VkSemaphore sdk;
+    if (vkCreateSemaphore(c->device, &info, NULL, &sdk) != VK_SUCCESS) return 0;
+    VkTemporalFrame first = {.frame_id = 1}, second = {.frame_id = 2};
+    retain_inputs(&first, 1, (DlssgCompletion){sdk, 1});
+    retain_inputs(&second, 2, (DlssgCompletion){sdk, 2});
+    collect_inputs(0);
+    int ok = !first.frame_id && !second.frame_id && input_count == 2;
+    VkSemaphoreSignalInfo signal = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+                                    .semaphore = sdk, .value = 2};
+    if (vkSignalSemaphore(c->device, &signal) == VK_SUCCESS) {
+        collect_inputs(0);
+        ok = ok && input_count == 1 && input_retire[input_head].frame.frame_id == 2;
+        signal.semaphore = c->timeline;
+        if (vkSignalSemaphore(c->device, &signal) == VK_SUCCESS) {
+            vk_present_drain_inputs();
+            ok = ok && !input_count;
+        } else ok = 0;
+    } else ok = 0;
+    // These entries have no resources and no submitted work. Discard them if a host signal failed.
+    if (!ok) {
+        memset(input_retire, 0, sizeof input_retire);
+        input_head = input_count = 0;
+    }
+    vkDestroySemaphore(c->device, sdk, NULL);
+    return ok;
+}
+
+static int create_swapchain(void);
+static int lifecycle_destroy_swapchain(void);
+static int lifecycle_drain(void) { collect_inputs(1); return 1; }
+static int lifecycle_no_create(void) { return 1; }
+static int lifecycle_create(void) {
+    int width = 0, height = 0;
+    wsys_client_size(&width, &height);
+    return wsys_minimized() || width <= 0 || height <= 0 ? 1 : create_swapchain();
+}
+static const DlssgHostLifecycle host_lifecycle = {lifecycle_drain, lifecycle_destroy_swapchain, lifecycle_create};
+static const DlssgHostLifecycle shutdown_lifecycle = {lifecycle_drain, lifecycle_destroy_swapchain, lifecycle_no_create};
+
 // Queues the present of a blit vk_present_blit left waiting (g_pl held). A swapchain rebuild and the next blit flush it
 // first; the device release drops it.
-static void flip_locked(void) {
+static void flip_locked(VkTemporalFrame *frame, uint64_t gpu_value) {
     if (!g_flip_on) return;
     g_flip_on = 0;
     if (!g_sc) return;
+    void *token = g_flip_token;
+    g_flip_token = NULL;
+    int tags_sent = 0;
+    if (frame && frame->frame_id == g_flip_frame && frame->depth.image && token) {
+        const VkTemporalImage *d = &frame->depth, *m = &frame->motion;
+        const DlssgTagFrame input = {
+            .frame_id = frame->frame_id, .width = frame->width, .height = frame->height,
+            .depth = {d->image, d->view, d->format, d->layout, d->usage},
+            .motion = {m->image, m->view, m->format, m->layout, m->usage},
+            .hudless = {frame->hudless_eligible ? frame->hudless.image : VK_NULL_HANDLE,
+                        frame->hudless.view, frame->hudless.format,
+                        frame->hudless.layout, frame->hudless.usage},
+            .hudless_width = frame->hudless_width, .hudless_height = frame->hudless_height,
+            .diagnostic_id = frame->diagnostic_id, .camera_rows = frame->camera_rows,
+            .jitter = {frame->jitter[0], frame->jitter[1]},
+            .motion_scale = {frame->motion_scale[0], frame->motion_scale[1]},
+            .depth_range = {frame->depth_range[0], frame->depth_range[1]},
+            .depth_minus_w = frame->depth_minus_w, .reset = frame->reset,
+            .loaded_gameplay = frame_step_world_us() >= 0};
+        tags_sent = dlssg_tag_present(&input, token);
+    }
+    if (dlssg_sync_ratio(&host_lifecycle, tags_sent == 1) != 1) {
+        if (dlssg_sync_feature(&host_lifecycle, 1) != 1)
+            rt_fatal("DLSS-G: could not recover from a mode change failure");
+        // Recovery replaced the swapchain. Its old acquired index and semaphore belong to the discarded frame.
+        dlssg_reset_history();
+        return;
+    }
+    const int external_use = tags_sent != 0 && dlssg_generation_active();
+    DlssgCompletion previous = {0};
+    if (external_use && !dlssg_query_completion(&previous))
+        rt_fatal("DLSS-G: could not establish input completion baseline for frame %llu",
+                 (unsigned long long)g_flip_frame);
+    dlssg_present_marker(token, 0);
     vk_reflex_marker(4);   //VK_LATENCY_MARKER_PRESENT_START_NV
-    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
+    const uint64_t id = token ? g_flip_frame : __atomic_load_n(&g_reflex_present_id, __ATOMIC_RELAXED);
+    const VkPresentIdKHR present_id = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
+                                       .swapchainCount = 1, .pPresentIds = &id};
+    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+                           .pNext = vk_ctx()->has_nv_reflex && (!dlssg_tag_diagnostics() || token) ? &present_id : NULL,
+                           .waitSemaphoreCount = 1,
                            .pWaitSemaphores = &g_render_done[g_flip_idx], .swapchainCount = 1, .pSwapchains = &g_sc,
                            .pImageIndices = &g_flip_idx};
     vk_queue_lock();
-    VkResult r = vkQueuePresentKHR(vk_ctx()->gfx_queue, &pi);
+    plat_rmutex_lock(&g_swapchain_calls);
+    VkResult r = dlssg_present_dispatch()->queue_present(vk_ctx()->gfx_queue, &pi);
+    plat_rmutex_unlock(&g_swapchain_calls);
     vk_queue_unlock();
     vk_reflex_marker(5);   //VK_LATENCY_MARKER_PRESENT_END_NV
+    dlssg_present_marker(token, 1);
+    if (dlssg_runtime_session() && dlssg_uses_proxy_swapchain() && vk_validation_errors_total())
+        rt_fatal("DLSS-G: proxy presentation stopped after a Vulkan validation error");
+    DlssgCompletion completion = {0};
+    const int state_ok = dlssg_note_present(token, (int)r, &completion);
+    if (external_use) {
+        // Even a failed present may have queued SDK work. Only accept an SDK milestone
+        // advanced by this call. If it cannot be established, stop with the images alive.
+        if (!state_ok || !new_input_completion(previous, completion))
+            rt_fatal("DLSS-G: frame %llu present result %d did not provide a new input completion",
+                     (unsigned long long)g_flip_frame, (int)r);
+        retain_inputs(frame, gpu_value, completion);
+    }
+    static unsigned logged_lifecycle;
+    if (token && logged_lifecycle < 12 && frame_step_world_us() >= 0) {
+        logged_lifecycle++;
+        rt_log("DLSS-G lifecycle: frame %llu render-submit and present markers issued with the same token, present result %d",
+               (unsigned long long)g_flip_frame, (int)r);
+    }
     __atomic_add_fetch(&g_reflex_present_id, 1, __ATOMIC_RELAXED);
     vk_device_fault_report(r);
+    if (r != VK_SUCCESS) dlssg_reset_history();
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
 }
 
@@ -394,9 +578,41 @@ static void free_capture(void) {
     g_cap_valid = 0;
 }
 
+static int lifecycle_destroy_swapchain(void) {
+    VkCtx *c = vk_ctx();
+    vk_queue_lock();
+    plat_rmutex_lock(&g_swapchain_calls);
+    const VkResult result = dlssg_present_dispatch()->device_wait_idle(c->device);
+    if (result == VK_SUCCESS) {
+        if (dlssg_runtime_session() && dlssg_uses_proxy_swapchain()) {
+            DlssgCompletion completed = {0};
+            if (!dlssg_query_completion(&completed))
+                rt_log("DLSS-G: final presentation statistics were unavailable after the GPU drain");
+        }
+        g_flip_token = NULL;
+        g_flip_on = 0;
+        for (uint32_t i = 0; i < g_sc_n; ++i) {
+            if (g_sc_view[i]) vkDestroyImageView(c->device, g_sc_view[i], NULL);
+            if (g_render_done[i]) vkDestroySemaphore(c->device, g_render_done[i], NULL);
+            g_sc_view[i] = VK_NULL_HANDLE;
+            g_render_done[i] = VK_NULL_HANDLE;
+        }
+        if (g_sc) dlssg_present_dispatch()->destroy_swapchain(c->device, g_sc, NULL);
+        g_sc = VK_NULL_HANDLE;
+        g_sc_n = 0;
+        dlssg_reset_history();
+    }
+    plat_rmutex_unlock(&g_swapchain_calls);
+    vk_queue_unlock();
+    return result == VK_SUCCESS;
+}
+
 // Returns 1 with a usable swapchain, 0 when the window has no area (minimised). Called with g_pl held.
 static int create_swapchain(void) {
-    flip_locked();   // the acquired image goes out before its swapchain is replaced
+    flip_locked(NULL, 0);   // the acquired image goes out before its swapchain is replaced
+    collect_inputs(1);      // the borrowed SDK semaphore must outlive every pending snapshot
+    if (dlssg_generation_active() && dlssg_sync_ratio(&host_lifecycle, 0) != 1) return 0;
+    dlssg_reset_history();
     VkCtx *c = vk_ctx();
     VkSurfaceCapabilitiesKHR caps;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c->phys, g_surface, &caps) != VK_SUCCESS) return 0;
@@ -423,7 +639,8 @@ static int create_swapchain(void) {
     if (count > 8) count = 8;
 
     vk_queue_lock();
-    vkDeviceWaitIdle(c->device);
+    plat_rmutex_lock(&g_swapchain_calls);
+    dlssg_present_dispatch()->device_wait_idle(c->device);
     VkSwapchainKHR old = g_sc;
     VkSwapchainCreateInfoKHR ci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = g_surface, .minImageCount = count,
@@ -433,10 +650,11 @@ static int create_swapchain(void) {
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pick_present_mode(c->phys), .clipped = VK_TRUE,
         .oldSwapchain = old};
-    VkResult r = vkCreateSwapchainKHR(c->device, &ci, NULL, &g_sc);
+    VkResult r = dlssg_present_dispatch()->create_swapchain(c->device, &ci, NULL, &g_sc);
     if (r != VK_SUCCESS) {
         rt_log("gfx: vkCreateSwapchainKHR failed (%d)", (int)r);
         g_sc = old;
+        plat_rmutex_unlock(&g_swapchain_calls);
         vk_queue_unlock();
         return 0;
     }
@@ -445,14 +663,28 @@ static int create_swapchain(void) {
         if (g_sc_view[i]) vkDestroyImageView(c->device, g_sc_view[i], NULL);
         g_sc_view[i] = VK_NULL_HANDLE;
     }
-    if (old) vkDestroySwapchainKHR(c->device, old, NULL);
+    if (old) dlssg_present_dispatch()->destroy_swapchain(c->device, old, NULL);
     g_sc_fmt = sf.format;
     g_sc_hdr = hdr;
     vk_hdr_set_active(hdr);
     if (hdr) vk_hdr_metadata(g_sc, 1);
     g_sc_ext = ext;
-    g_sc_n = MAX_IMAGES;
-    vkGetSwapchainImagesKHR(c->device, g_sc, &g_sc_n, g_sc_img);
+    const DlssgPresentDispatch *dispatch = dlssg_present_dispatch();
+    g_sc_n = 0;
+    r = dispatch->get_swapchain_images(c->device, g_sc, &g_sc_n, NULL);
+    if (r == VK_SUCCESS && g_sc_n && g_sc_n <= MAX_IMAGES)
+        r = dispatch->get_swapchain_images(c->device, g_sc, &g_sc_n, g_sc_img);
+    else if (r == VK_SUCCESS)
+        r = VK_ERROR_INITIALIZATION_FAILED;
+    if (r != VK_SUCCESS) {
+        rt_log("gfx: vkGetSwapchainImagesKHR failed (%d)", (int)r);
+        dispatch->destroy_swapchain(c->device, g_sc, NULL);
+        g_sc = VK_NULL_HANDLE;
+        g_sc_n = 0;
+        plat_rmutex_unlock(&g_swapchain_calls);
+        vk_queue_unlock();
+        return 0;
+    }
     VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (uint32_t i = 0; i < g_sc_n; i++) {
         vkCreateSemaphore(c->device, &semi, NULL, &g_render_done[i]);
@@ -462,9 +694,10 @@ static int create_swapchain(void) {
         if (vkCreateImageView(c->device, &vi, NULL, &g_sc_view[i]) != VK_SUCCESS) g_sc_view[i] = VK_NULL_HANDLE;
     }
     free_capture();
-    vk_queue_unlock();
     g_reflex_mode = -1;
     reflex_apply_locked();
+    plat_rmutex_unlock(&g_swapchain_calls);
+    vk_queue_unlock();
     plat_xchg32(&g_dirty, 0);
     return 1;
 }
@@ -663,12 +896,81 @@ int gfx_picture_rect(float out[4]) {
     return 1;
 }
 
-static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], int defer) {
+static const VkTemporalImage *convert_guest_color(VkCommandBuffer cb, VkTemporalFrame *frame) {
+    // The verified guest shader e366346812b0b6a7 copies a single float texture to an sRGB view.
+    // Its underlying UNORM image is then presented as encoded bytes.
+    const uint32_t w = frame->pre_hud_width, h = frame->pre_hud_height;
+    VkFormatProperties source, destination;
+    vkGetPhysicalDeviceFormatProperties(vk_ctx()->phys, frame->pre_hud.format, &source);
+    vkGetPhysicalDeviceFormatProperties(vk_ctx()->phys, frame->final_view_format, &destination);
+    if (!(source.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
+        !(destination.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) ||
+        !vk_temporal_color_create(&frame->guest_srgb, frame->final_view_format, w, h) ||
+        !vk_temporal_color_create(&frame->guest_backing, VK_FORMAT_R8G8B8A8_UNORM, w, h)) return NULL;
+    sync_barrier(cb, frame->guest_srgb.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                 VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    const VkImageBlit blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .srcOffsets = {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}},
+        .dstOffsets = {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}}};
+    vkCmdBlitImage(cb, frame->pre_hud.image, frame->pre_hud.layout, frame->guest_srgb.image,
+                   VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
+    sync_barrier(cb, frame->guest_srgb.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                 VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    sync_barrier(cb, frame->guest_backing.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                 VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    const VkImageCopy copy = {.srcSubresource = blit.srcSubresource, .dstSubresource = blit.dstSubresource,
+                              .extent = {w, h, 1}};
+    vkCmdCopyImage(cb, frame->guest_srgb.image, VK_IMAGE_LAYOUT_GENERAL, frame->guest_backing.image,
+                   VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+    sync_barrier(cb, frame->guest_backing.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    return &frame->guest_backing;
+}
+
+static void convert_hudless(VkCommandBuffer cb, VkTemporalFrame *frame, const VkTemporalImage *source_image,
+                            const VkImageBlit *region) {
+    if (!source_image->image) return;
+    VkFormatProperties from, to;
+    vkGetPhysicalDeviceFormatProperties(vk_ctx()->phys, source_image->format, &from);
+    vkGetPhysicalDeviceFormatProperties(vk_ctx()->phys, g_sc_fmt, &to);
+    const VkFormatFeatureFlags source = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    if ((from.optimalTilingFeatures & source) != source ||
+        !(to.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) return;
+    if (!vk_temporal_color_create(&frame->hudless, g_sc_fmt, g_sc_ext.width, g_sc_ext.height)) return;
+    frame->hudless_width = g_sc_ext.width;
+    frame->hudless_height = g_sc_ext.height;
+    sync_barrier(cb, frame->hudless.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                 VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    if (region->dstOffsets[0].x || region->dstOffsets[0].y ||
+        region->dstOffsets[1].x != (int)g_sc_ext.width || region->dstOffsets[1].y != (int)g_sc_ext.height) {
+        const VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
+        const VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, frame->hudless.image, frame->hudless.layout, &black, 1, &all);
+        sync_barrier(cb, frame->hudless.image, frame->hudless.layout, frame->hudless.layout,
+                     VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    }
+    vkCmdBlitImage(cb, source_image->image, source_image->layout, frame->hudless.image, frame->hudless.layout,
+                   1, region, VK_FILTER_LINEAR);
+    sync_barrier(cb, frame->hudless.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                 VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
+}
+
+static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], int defer, VkTemporalFrame *frame) {
     int general = layout == VK_IMAGE_LAYOUT_GENERAL;
     gfx_window_start();
     VkCtx *c = vk_ctx();
     plat_rmutex_lock(&g_pl);
-    flip_locked();
+    flip_locked(NULL, 0);
+    if (dlssg_runtime_session() && dlssg_planned_multiplier() > 1 && vk_validation_errors_total())
+        rt_fatal("DLSS-G: activation stopped because Vulkan validation reported an error");
+    if (dlssg_sync_feature(&host_lifecycle, 0) != 1 &&
+        dlssg_sync_feature(&host_lifecycle, 1) != 1)
+        rt_fatal("DLSS-G: could not restore safe presentation after a feature transition");
     if (!g_sc || plat_cas32(&g_dirty, 0, 0)) {
         if (!wsys_minimized() && !create_swapchain() && !g_sc) goto out;
     }
@@ -680,11 +982,11 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         goto out;
     }
     uint32_t idx = 0;
-    VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+    VkResult r = acquire_swapchain_image(c->device, g_acquire[slot], &idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         plat_xchg32(&g_dirty, 1);
         if (!create_swapchain()) goto out;
-        r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+        r = acquire_swapchain_image(c->device, g_acquire[slot], &idx);
     }
     vk_device_fault_report(r);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) goto out;     // lost, not ready: skip the frame
@@ -710,6 +1012,15 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
                      g_sc_ext.height, cw, ch, g_scaler};
     int overlay = g_sc_view[idx] &&
                   menu_overlay_frame(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), &mt, &menu_shot);
+    static int audited;
+    const int audit_enabled = rt_knob("DLSSG_HUD_AUDIT", "0");
+    const uint64_t audit_frame = audit_enabled ? vk_dump_frame() : 0;
+    const int audit_hud = audit_enabled && !audited && frame && frame->pre_hud.image && !overlay &&
+                          (audit_frame ? frame->frame_id == audit_frame : frame_step_world_us() >= 1500000);
+    if (audit_hud && !frame->pre_hud_eligible)
+        rt_log("DLSS-G HUD audit: ineligible frame %llu, final-copy=%d, scene modifier=%016llx",
+               (unsigned long long)frame->frame_id, frame->final_copy_seen,
+               (unsigned long long)frame->pre_hud_reject_shader);
     int cap = (g_capture || menu_shot) && ensure_capture_buffer();
     int thumb = g_th_n && ensure_thumbs();
 
@@ -759,6 +1070,41 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
             .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{to[0], to[1], 0}, {to[0] + to[2], to[1] + to[3], 1}}};
         vkCmdBlitImage(cb, psrc, general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_LINEAR);
+        static int logged_hud_conversion;
+        if (!logged_hud_conversion && frame && frame->pre_hud.image && frame_step_world_us() >= 0 &&
+            rt_knob("DLSSG_HUD_AUDIT", "0")) {
+            logged_hud_conversion = 1;
+            rt_log("DLSS-G HUD conversion: guest format %d, swapchain format %d, graded=%d, HDR=%d, source %dx%d, crop %dx%d, destination %dx%d of %ux%u",
+                   (int)fmt, (int)g_sc_fmt, graded != VK_NULL_HANDLE, g_sc_hdr, w, h, cw, ch, to[2], to[3],
+                   g_sc_ext.width, g_sc_ext.height);
+        }
+        if (audit_hud && g_sc_hdr && src != frame->pre_hud_source)
+            rt_log("DLSS-G HUD audit: frame %llu has a different pre-HUD and presented scene target",
+                   (unsigned long long)frame->frame_id);
+        // Reuse the same final blit, including the source image format the guest actually presents.
+        if (frame && (frame->pre_hud_eligible || audit_hud) && frame->final_copy_seen && !g_sc_hdr &&
+            src == frame->final_color_image && fmt == VK_FORMAT_R8G8B8A8_UNORM &&
+            (g_sc_fmt == VK_FORMAT_B8G8R8A8_UNORM || g_sc_fmt == VK_FORMAT_R8G8B8A8_UNORM) &&
+            frame->pre_hud_width == (uint32_t)w && frame->pre_hud_height == (uint32_t)h) {
+            const VkTemporalImage *guest = convert_guest_color(cb, frame);
+            if (guest) {
+                if (graded) {
+                    VkImage adjusted = vk_color_record_view(cb, guest->image, guest->view, guest->format, rect);
+                    const VkTemporalImage color = {.image = adjusted, .format = pfmt, .layout = VK_IMAGE_LAYOUT_GENERAL};
+                    convert_hudless(cb, frame, &color, &region);
+                } else convert_hudless(cb, frame, guest, &region);
+            }
+            frame->hudless_eligible = frame->pre_hud_eligible && frame->hudless.image != VK_NULL_HANDLE;
+        }
+        if (frame && (frame->pre_hud_eligible || audit_hud) && frame->final_copy_seen && graded && g_sc_hdr && src == frame->pre_hud_source &&
+            fmt == frame->pre_hud.format &&
+            (g_sc_fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || g_sc_fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32) &&
+            frame->pre_hud_width == (uint32_t)w && frame->pre_hud_height == (uint32_t)h) {
+            VkImage encoded = vk_hdr_encode_view(cb, frame->pre_hud.image, frame->pre_hud.view, fmt, rect);
+            const VkTemporalImage pq = {.image = encoded, .format = pfmt, .layout = VK_IMAGE_LAYOUT_GENERAL};
+            convert_hudless(cb, frame, &pq, &region);
+            frame->hudless_eligible = frame->pre_hud_eligible && frame->hudless.image != VK_NULL_HANDLE;
+        }
         if (general)   // later submissions that write the source wait for the blit's read
             sync_barrier(cb, psrc, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
@@ -789,6 +1135,29 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         last_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         last_write = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
     }
+    VkBuffer audit_buffer = VK_NULL_HANDLE;
+    VmaAllocation audit_alloc = NULL;
+    VmaAllocationInfo audit_info = {0};
+    const VkDeviceSize audit_bytes = (VkDeviceSize)g_sc_ext.width * g_sc_ext.height * 4;
+    if (audit_hud && frame->hudless.image) {
+        const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 2 * audit_bytes,
+                                       .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        const VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+            .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        if (vmaCreateBuffer(c->vma, &bi, &ai, &audit_buffer, &audit_alloc, &audit_info) == VK_SUCCESS) {
+            sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, last_stage, last_write,
+                         VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            VkBufferImageCopy bc = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                    .imageExtent = {g_sc_ext.width, g_sc_ext.height, 1}};
+            vkCmdCopyImageToBuffer(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, audit_buffer, 1, &bc);
+            bc.bufferOffset = audit_bytes;
+            vkCmdCopyImageToBuffer(cb, frame->hudless.image, frame->hudless.layout, audit_buffer, 1, &bc);
+            last = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            last_stage = VK_PIPELINE_STAGE_2_COPY_BIT;
+            last_write = 0;
+            audited = 1;
+        } else audit_buffer = VK_NULL_HANDLE;
+    }
     if (cap) {
         sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, last_stage, last_write,
                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -808,7 +1177,14 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         last_write = 0;
         record_thumb(cb, dst, slot);
     }
-    sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, last_write, VK_PIPELINE_STAGE_2_NONE, 0);
+    // Streamline's proxy images are regular images read by its pacer, not native presentable images.
+    if (dlssg_uses_proxy_swapchain()) {
+        if (last != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+            sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, last_stage, last_write,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    } else {
+        sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, last_write, VK_PIPELINE_STAGE_2_NONE, 0);
+    }
     vk_crumb(cb, VK_CRUMB_PRESENT_END, crumb);
     vkEndCommandBuffer(cb);
 
@@ -820,18 +1196,64 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &wait,
                         .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = 1,
                         .pSignalSemaphoreInfos = &sig};
+    const uint64_t frame_id = frame ? frame->frame_id : 0;
+    void *token = dlssg_frame_token(frame_id);
+    dlssg_sleep_frame(token);
     vk_queue_lock();
+    dlssg_render_submit_marker(token, 0);
     r = vkQueueSubmit2(c->gfx_queue, 1, &si, g_fence[slot]);
+    dlssg_render_submit_marker(token, 1);
     vk_queue_unlock();
     if (r == VK_SUCCESS) {
+        g_flip_token = token;
+        g_flip_frame = frame_id;
         g_flip_on = 1;
         g_flip_idx = idx;
-        if (!defer) flip_locked();
+        if (!defer) flip_locked(NULL, 0);
     } else {
         vk_device_fault_report(r);
         rt_log("gfx: present submit failed (%d)", (int)r);
     }
     g_frame++;
+    if (audit_buffer) {
+        if (r == VK_SUCCESS &&
+            vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull) != VK_SUCCESS)
+            rt_fatal("DLSS-G HUD audit: readback fence did not complete");
+        if (r == VK_SUCCESS &&
+            vmaInvalidateAllocation(c->vma, audit_alloc, 0, VK_WHOLE_SIZE) == VK_SUCCESS && audit_info.pMappedData) {
+            const uint8_t *pixels = audit_info.pMappedData;
+            uint64_t count = 0, sum = 0, within_one = 0, present_sum = 0, hudless_sum = 0;
+            unsigned maximum = 0;
+            // The center of the scripted gameplay view excludes the hearts, map and location banner.
+            for (uint32_t y = g_sc_ext.height / 4; y < g_sc_ext.height * 5 / 8; y++)
+                for (uint32_t x = g_sc_ext.width / 4; x < g_sc_ext.width * 3 / 4; x++)
+                    for (unsigned channel = 0; channel < 3; channel++) {
+                        const size_t i = ((size_t)y * g_sc_ext.width + x) * 4;
+                        unsigned present_code = pixels[i + channel], hudless_code = pixels[audit_bytes + i + channel];
+                        if (g_sc_hdr) {
+                            uint32_t a, b;
+                            memcpy(&a, pixels + i, sizeof a);
+                            memcpy(&b, pixels + audit_bytes + i, sizeof b);
+                            present_code = (a >> (10 * channel)) & 1023;
+                            hudless_code = (b >> (10 * channel)) & 1023;
+                        }
+                        const unsigned delta = (unsigned)abs((int)present_code - (int)hudless_code);
+                        sum += delta;
+                        present_sum += present_code;
+                        hudless_sum += hudless_code;
+                        count++;
+                        within_one += delta <= 1;
+                        if (delta > maximum) maximum = delta;
+                    }
+            if (count && maximum > 1) frame->hudless_eligible = 0;
+            if (count)
+                rt_log("DLSS-G HUD audit: frame %llu, %llu scene RGB samples, mean error %.4f, max %u, within one code %.2f%%, present mean %.2f, HUD-less mean %.2f",
+                       (unsigned long long)frame_id, (unsigned long long)count,
+                       (double)sum / count, maximum, 100.0 * within_one / count,
+                       (double)present_sum / count, (double)hudless_sum / count);
+        }
+        vmaDestroyBuffer(c->vma, audit_buffer, audit_alloc);
+    }
     if (cap) {
         vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull);
         vmaInvalidateAllocation(c->vma, g_cap_alloc, 0, VK_WHOLE_SIZE);
@@ -845,16 +1267,17 @@ out:
 }
 
 void vk_present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]) {
-    present_image(src, layout, fmt, w, h, crop, 0);
+    present_image(src, layout, fmt, w, h, crop, 0, 0);
 }
 
-void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]) {
-    present_image(src, layout, fmt, w, h, crop, 1);
+void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], VkTemporalFrame *frame) {
+    present_image(src, layout, fmt, w, h, crop, 1, frame);
 }
 
-void vk_present_flip(void) {
+void vk_present_flip(VkTemporalFrame *frame, uint64_t gpu_value) {
     plat_rmutex_lock(&g_pl);
-    flip_locked();
+    collect_inputs(0);
+    flip_locked(frame, gpu_value);
     plat_rmutex_unlock(&g_pl);
 }
 
@@ -869,11 +1292,17 @@ void gfx_window_resize(int cw, int chh) {
 // Called by vk_shutdown before the device goes away; the window and its thread stay.
 void gfx_window_release_vk(void) {
     VkCtx *c = vk_ctx();
+    plat_mutex_lock(&g_reflex_wait);
     plat_rmutex_lock(&g_pl);
     if (c && g_started) {
+        if (dlssg_sync_feature(&shutdown_lifecycle, 1) != 1)
+            rt_fatal("DLSS-G: feature shutdown could not complete safely");
+        collect_inputs(1);
         vk_queue_lock();
-        vkDeviceWaitIdle(c->device);
-        vk_queue_unlock();
+        plat_rmutex_lock(&g_swapchain_calls);
+        dlssg_present_dispatch()->device_wait_idle(c->device);
+
+        g_flip_token = NULL;
         g_flip_on = 0;   // its blit is done (device idle); the swapchain goes away unpresented
         menu_vk_release();
         vk_fsr_release();
@@ -893,13 +1322,20 @@ void gfx_window_release_vk(void) {
         }
         if (g_pool) vkDestroyCommandPool(c->device, g_pool, NULL);
         if (g_reflex_sem) vkDestroySemaphore(c->device, g_reflex_sem, NULL);
-        if (g_sc) vkDestroySwapchainKHR(c->device, g_sc, NULL);
-        if (g_surface) vkDestroySurfaceKHR(c->instance, g_surface, NULL);
+        if (g_sc) dlssg_present_dispatch()->destroy_swapchain(c->device, g_sc, NULL);
+        if (g_surface) {
+            PFN_vkDestroySurfaceKHR destroy =
+                (PFN_vkDestroySurfaceKHR)dlssg_instance_proc(c->instance, "vkDestroySurfaceKHR");
+            (destroy ? destroy : vkDestroySurfaceKHR)(c->instance, g_surface, NULL);
+        }
         g_sc = VK_NULL_HANDLE; g_surface = VK_NULL_HANDLE; g_pool = VK_NULL_HANDLE; g_reflex_sem = VK_NULL_HANDLE; g_sc_n = 0;
         g_reflex_mode = -1;
+        plat_rmutex_unlock(&g_swapchain_calls);
+        vk_queue_unlock();
         g_started = 0;     // the window and its thread stay; the next gfx_window_start makes a new surface
     }
     plat_rmutex_unlock(&g_pl);
+    plat_mutex_unlock(&g_reflex_wait);
 }
 
 void gfx_window_start(void) {

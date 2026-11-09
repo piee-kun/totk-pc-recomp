@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "dlssg.h"
 #include "flight.h"
 #include "gfx.h"
 #include "host.h"
@@ -33,12 +34,19 @@
 
 #define WEAK __attribute__((weak))
 
-typedef struct { VkImage image; VkFormat format; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value; } PresentJob;
+typedef struct {
+    VkImage image;
+    VkFormat format;
+    VkImageLayout layout;
+    int w, h, has_crop, crop[4];
+    uint64_t frame, at, queued, value;
+    VkTemporalFrame temporal;
+} PresentJob;
 
 static PlatMutex pl = PLAT_MUTEX_INIT;
 static PlatCond pcv = PLAT_COND_INIT;   // job queued, job taken, job submitted
 static PresentJob job;
-static int pending, busy, present_thread;
+static int pending, busy, present_thread, temporal_flipping;
 
 // Sleeps on a high-resolution timer to 1 ms before at, then yields until at: the timer alone wakes up to ~0.5 ms late.
 static void wait_until(uint64_t at) {
@@ -50,6 +58,7 @@ static void wait_until(uint64_t at) {
 static void present_main(void *arg) {
     (void)arg;
     uint64_t last = 0, last_queued = 0;
+    struct { uint64_t frame, fence; } observed[12] = {0};
     plat_mutex_lock(&pl);
     for (;;) {
         while (!pending) plat_cond_wait(&pcv, &pl);
@@ -58,20 +67,56 @@ static void present_main(void *arg) {
         busy = 1;
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
+        for (unsigned i = 0; i < sizeof observed / sizeof *observed; i++) {
+            if (observed[i].fence && vk_sync_fence_done() >= observed[i].fence) {
+                rt_log("DLSS-G handoff %u: frame %llu GPU timeline reached %llu", i + 1,
+                       (unsigned long long)observed[i].frame, (unsigned long long)observed[i].fence);
+                observed[i].fence = 0;
+            }
+        }
+        if (j.temporal.diagnostic_id) {
+            rt_log("DLSS-G handoff %u: received frame %llu, pre-HUD color %p (%ux%u)",
+                   j.temporal.diagnostic_id, (unsigned long long)j.frame, (void *)j.temporal.pre_hud.image,
+                   j.temporal.pre_hud_width, j.temporal.pre_hud_height);
+            if (j.temporal.diagnostic_id <= 2) {
+                for (unsigned camera = 0; camera < 2; camera++)
+                    for (unsigned row = 0; row < 16; row++) {
+                        const float *r = j.temporal.camera_rows[camera][row];
+                        rt_log("DLSS-G camera: frame %llu %s row %u %.9g %.9g %.9g %.9g",
+                               (unsigned long long)j.frame, camera ? "previous" : "current", row,
+                               r[0], r[1], r[2], r[3]);
+                    }
+            }
+        }
+        dlssg_plan_frame(cfg_value("TOTK_DLSSG"),
+                         last_queued && j.queued > last_queued ? (j.queued - last_queued) / 1e9 : 0.0,
+                         gfx_window_refresh_hz());
         if (flight_on) vk_thumbs_frame(j.frame);
-        vk_present_blit(j.image, VK_IMAGE_LAYOUT_GENERAL, j.format, j.w, j.h, j.has_crop ? j.crop : NULL);
+        vk_present_blit(j.image, j.layout, j.format, j.w, j.h, j.has_crop ? j.crop : NULL, &j.temporal);
         uint64_t f = vk_sync_submit(NULL, 0);   // a timeline value after the blit: deferred destruction waits for the blit too
         if (j.value && f != j.value)
             rt_fatal("vk: the present of frame %llu signalled %llu, queued as %llu", (unsigned long long)j.frame,
                      (unsigned long long)f, (unsigned long long)j.value);
         plat_mutex_lock(&pl);
         busy = 0;
+        temporal_flipping = j.temporal.depth.image != VK_NULL_HANDLE;
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         uint64_t t0 = kern_now_ns();
         wait_until(j.at);
         uint64_t t1 = kern_now_ns();
-        vk_present_flip();
+        vk_present_flip(&j.temporal, f);
+        if (j.temporal.depth.image) {
+            if (j.temporal.diagnostic_id) {
+                unsigned i = j.temporal.diagnostic_id - 1;
+                observed[i].frame = j.frame;
+                observed[i].fence = f;
+                rt_log("DLSS-G handoff %u: frame %llu retirement queued after flip, timeline %llu",
+                       i + 1, (unsigned long long)j.frame, (unsigned long long)f);
+            }
+            vk_dlaa_release_temporal(&j.temporal);
+        }
+
         // TOTK_TRACE=present: one line per present: the host present's interval, the interval of the game's present
         // calls (when the host present went out before back-edge pacing), the wait and how far past its target it went
         if (rt_trace & RT_TRACE_PRESENT)
@@ -83,6 +128,8 @@ static void present_main(void *arg) {
         last_queued = j.queued;
         vk_pipeline_autosave();   // starts the autosave thread once
         plat_mutex_lock(&pl);
+        temporal_flipping = 0;
+        plat_cond_broadcast(&pcv);
     }
     return;
 }
@@ -101,12 +148,14 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
                           uint64_t value) {
     static volatile int32_t n_skipped;
     vk_exec_frame_log(t, frame);
+    VkTemporalFrame temporal = vk_dlaa_take_temporal(frame);
     vk_dlaa_frame();
     vk_mem_census(frame);
     if (vk_dump_armed) vk_dump_present(frame);
     __atomic_store_n(&gfx_counters.validation_errors, (uint64_t)vk_validation_errors_total(), __ATOMIC_RELAXED);
     const VkTexImage *img = vk_texture_get(t);
     if (!img || !(img->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
+        vk_dlaa_release_temporal(&temporal);
         if (plat_inc32(&n_skipped) <= 8)
             rt_log("vk: present of texture %p (format %#x) skipped: no colour image", (const void *)t, t ? t->d.format : 0);
         if (value) {   // the queued value is still signalled, in order
@@ -116,8 +165,8 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
         }
         return;
     }
-    PresentJob j = {.image = img->image, .format = img->format, .w = (int)img->width, .h = (int)img->height, .frame = frame,
-                    .at = at_ns, .queued = queued, .value = value};
+    PresentJob j = {.image = img->image, .format = img->format, .layout = VK_IMAGE_LAYOUT_GENERAL, .w = (int)img->width, .h = (int)img->height, .frame = frame,
+                    .at = at_ns, .queued = queued, .value = value, .temporal = temporal};
     vk_hdr_present_source(img, &j.image, &j.format);   // TOTK_HDR: the float picture the game copied into it, same size
     if (crop) {
         j.has_crop = 1;
@@ -130,6 +179,9 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
         present_thread = 1;
     }
     while (pending) plat_cond_wait(&pcv, &pl);   // one present in waiting at most
+    if (j.temporal.diagnostic_id)
+        rt_log("DLSS-G handoff %u: queued frame %llu with final color %p",
+               j.temporal.diagnostic_id, (unsigned long long)frame, (void *)j.image);
     job = j;
     pending = 1;
     plat_cond_broadcast(&pcv);
@@ -530,6 +582,12 @@ void vk_backend_shutdown(void) {
     replay_drain(DR_FINISH);
     gfx_exit_log();
     vk_present_drain();
+    plat_mutex_lock(&pl);
+    while (temporal_flipping) plat_cond_wait(&pcv, &pl);
+    plat_mutex_unlock(&pl);
+    vk_present_drain_inputs();
+    VkTemporalFrame discarded = vk_dlaa_take_temporal(0);
+    vk_dlaa_release_temporal(&discarded);
     vk_sync_shutdown();
     vk_mem_shutdown();
     vk_shutdown();

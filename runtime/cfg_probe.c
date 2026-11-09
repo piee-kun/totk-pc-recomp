@@ -435,8 +435,16 @@ int probe_cfg(void) {
     CHECK(plat_file_write(path, old_layout_own, sizeof old_layout_own - 1) && cfg_load(path) == 1 &&
               EQ(cfg_get("TOTK_PAD_LAYOUT"), "nintendo") && EQ(cfg_get("TOTK_PROMPTS"), "nintendo"),
           "a prompts line of the file's own wins over 0.1.9's pad_layout = xbox_prompts");
+    plat_setenv("TOTK_DLSSG", NULL);
+    const char *const fg_modes[] = {"off", "auto", "2", "3", "4", "5", "6"};
+    for (unsigned i = 0; i < sizeof fg_modes / sizeof *fg_modes; i++) {
+        cfg_set("TOTK_DLSSG", fg_modes[i]);
+        CHECK(cfg_save_to(path) == 1 && cfg_load(path) == 1 && EQ(cfg_value("TOTK_DLSSG"), fg_modes[i]),
+              "DLSS-G preference survives save and reload");
+    }
     plat_file_delete(path);
     cfg_load("cfg-probe-missing.ini");
+    CHECK(EQ(cfg_value("TOTK_DLSSG"), "off"), "DLSS-G defaults to Off");
     int listed = 0;
     for (int i = 0; cfg_meta_at(i); i++) {
         const CfgMeta *m = cfg_meta_at(i);

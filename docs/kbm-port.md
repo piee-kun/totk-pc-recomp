@@ -108,9 +108,9 @@ turns the watcher off, and `TOTK_SCREEN_WATCH_LOG` (default 1) logs each change 
    ZR and the screen contexts are read. Upstream pushes a `PCP_*` flag word once per game frame (`pc_ctx_player` in its
    `pc_input.h`). Here that would be a patch site that writes the flags into the patch page, read by
    `kbm_scheme_set_ctx`.
-2. **The camera veneer**, the direct mouse look: this patch includes it as the `mousedirect` set
-   (`recomp/patches-v143.txt`, docs/mousedirect.md), which adds the mouse to the 1.4.3 PlayerCamera's processed stick
-   after the dead zone and curve.
+2. **Direct mouse look** uses the upstream `mouse_direct` patch and camera callbacks
+   (`recomp/patches-v143.txt`, `runtime/mouse_direct.c`). Choose `mouse_mode = direct` or `stick`.
+   An existing `mouse_direct` toggle is read as a fallback when `mouse_mode` is unset.
 3. **Keyboard keycap prompts**: included as `prompts = keyboard`, which redraws the game's prompts with the PC scheme's
    keys (Kenney's CC0 "Input Prompts"; `tools/make_romfs_patches.py --prompts keyboard`). The action prompt's
    highlighted face button (`Nt_KeyTexA/B/X/Y_00`) is painted as its keycap, and its one-letter diamond panes become

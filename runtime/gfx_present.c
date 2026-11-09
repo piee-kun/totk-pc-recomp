@@ -74,6 +74,7 @@ void gfx_window_closed(void) {
     rt_log("gfx: window closed; %s", restart ? "restarting" : "exiting");
     fs_save_flush();
     vk_pipeline_save();
+    playtime_save();
     prof_write();   // plat_exit runs no atexit handlers
     if (restart) {
         plat_setenv("TOTK_REEXEC", NULL);   // the new process counts its own address-space retries (memory.c)
@@ -608,7 +609,7 @@ static int lifecycle_destroy_swapchain(void) {
 }
 
 // Returns 1 with a usable swapchain, 0 when the window has no area (minimised). Called with g_pl held.
-static int create_swapchain(void) {
+static int build_swapchain(void) {
     flip_locked(NULL, 0);   // the acquired image goes out before its swapchain is replaced
     collect_inputs(1);      // the borrowed SDK semaphore must outlive every pending snapshot
     if (dlssg_generation_active() && dlssg_sync_ratio(&host_lifecycle, 0) != 1) return 0;
@@ -698,8 +699,17 @@ static int create_swapchain(void) {
     reflex_apply_locked();
     plat_rmutex_unlock(&g_swapchain_calls);
     vk_queue_unlock();
-    plat_xchg32(&g_dirty, 0);
     return 1;
+}
+
+// Returns 1 with a usable swapchain, 0 when the window has no area (minimised). Called with g_pl held. The stale mark
+// goes before the surface is read: a resize during the build keeps it. The switch to fullscreen at start lands there
+// on the window thread, and the driver does not report the swapchain as out of date.
+static int create_swapchain(void) {
+    plat_xchg32(&g_dirty, 0);
+    if (build_swapchain()) return 1;
+    plat_xchg32(&g_dirty, 1);
+    return 0;
 }
 
 static void sync_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to, VkPipelineStageFlags2 s0,

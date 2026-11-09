@@ -308,6 +308,7 @@ void rt_frame_presented(const tex_t *t, uint64_t n) {
     fflush(stderr);
     fs_save_flush();
     vk_pipeline_save();   // no-op without the Vulkan back end
+    playtime_save();
     prof_write();
     if (dlssg_tag_diagnostics()) {
         // The timed boot exit leaves guest allocations to process teardown. Release the

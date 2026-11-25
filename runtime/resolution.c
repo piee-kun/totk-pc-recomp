@@ -99,11 +99,12 @@ static void scene_for(double k, unsigned *w, unsigned *h) {
     *h = (unsigned)(sh * fit + 0.5);
 }
 
-// The scene's share of the output for a TOTK_DLSS mode; 0 for dlaa (the scene keeps base_k), while DLSS/DLAA is off
-// (the mode the menu still holds would shrink the scene for the plain upscaler) and where DLSS cannot run (dlss_dll).
+// The scene's share of the output for a TOTK_DLSS mode. DLAA renders at native size. Keep the ordinary scene scale
+// when DLSS is disabled or its model library is missing.
 static double dlss_share(const char *m) {
     static const struct { const char *name; double k; } dlss[] = {
-        {"quality", 2.0 / 3.0}, {"balanced", 0.58}, {"performance", 0.5}, {"ultra_performance", 1.0 / 3.0}};
+        {"dlaa", 1.0}, {"quality", 2.0 / 3.0}, {"balanced", 0.58}, {"performance", 0.5},
+        {"ultra_performance", 1.0 / 3.0}};
     static int dll = -1;
     if (!cfg_bool("TOTK_DLAA") && strcmp(cfg_value("TOTK_UPSCALER"), "dlss")) return 0;
     for (int i = 0; i < (int)(sizeof dlss / sizeof dlss[0]); i++)
@@ -168,7 +169,7 @@ static void decide(void) {
             rt_log("resolution: TOTK_RENDER_SCALE=%s is not game or a percentage 25..400; game", s);
         }
     }
-    // A DLSS mode other than dlaa sets the scene size instead. On 1.4.3 with DLSS able to run (DLAA on, the DLL there)
+    // A DLSS mode sets the scene size instead. On 1.4.3 with DLSS able to run (DLAA on, the DLL there)
     // the mode can change while the game runs (res_dlss_mode): the scene patch is then always on and the heap is sized
     // for the largest scene the modes ask for. Everyone else keeps the game's own scene size and its dynamic resolution
     // unless render_scale or a DLSS mode asks for another, and a heap sized for that scene alone.
@@ -180,7 +181,7 @@ static void decide(void) {
     double sk = R.dlss_k ? R.dlss_k : k;
     if (R.live || R.dlss_k || R.ow * sk > SCENE_MAX || R.oh * sk > SCENE_MAX) R.scene_set = 1;
     scene_for(sk, &R.sw, &R.sh);
-    if (R.live) scene_for(fmax(k, 2.0 / 3.0), &R.hw, &R.hh);
+    if (R.live) scene_for(fmax(k, 1.0), &R.hw, &R.hh);  // includes a live switch to native-size DLAA
     else R.hw = R.sw, R.hh = R.sh;
     const char *sr = cfg_value("TOTK_SHADOW_RES");
     if (strcmp(sr, "game")) {
@@ -520,12 +521,13 @@ void res_init(void) {
            scene_on ? "" : " (the game's own 5/6 of the output)", (unsigned long long)res_heap_extra_kib());
 }
 
-// DLSS upscaling: textures are sampled for the output's resolution, not the scene's (NVIDIA's DLSS guide: a mip bias
-// of log2(render / output)), so their detail survives the scaling. 0 without a DLSS mode.
+// Match texture detail to the output size. NVIDIA's DLSS Super Resolution guide recommends one additional
+// mip level for reconstruction. Keep the existing ratio-only adjustment for an independently scaled scene.
 float res_dlss_lod_bias(void) {
     decide();
     double k = R.dlss_k ? R.dlss_k : (R.ow > 0 && R.sw < R.ow && strcmp(cfg_value("TOTK_UPSCALER"), "bilinear") ? (double)R.sw / R.ow : 0.0);
-    return k > 0.0 && k < 1.0 ? (float)log2(k) : 0.0f;
+    if (k <= 0.0 || k >= 1.0) return 0.0f;
+    return (float)log2(k) - (R.dlss_k ? 1.0f : 0.0f);
 }
 
 // 16:9 within 1% (1366x768 counts): the shape the game's own layouts and camera are made for.
@@ -637,14 +639,8 @@ void res_wanted_scene(unsigned scene[2]) {
     if (sscanf(cfg_value("TOTK_OUTPUT_RES"), "%ux%u%c", &w, &h, &tail) == 2 && w >= 1280 && h >= 720 && w <= 7680 && h <= 4320)
         ow = w & ~1u, oh = h & ~1u;
     double k = 5.0 / 6.0;
-    const char *m = cfg_value("TOTK_DLSS");
-    static const struct { const char *name; double k; } dlss[] = {
-        {"dlaa", 1.0}, {"quality", 2.0 / 3.0}, {"balanced", 0.58}, {"performance", 0.5}, {"ultra_performance", 1.0 / 3.0}};
-    int dlss_on = cfg_bool("TOTK_DLAA") || !strcmp(cfg_value("TOTK_UPSCALER"), "dlss");
-    double dk = 0;
-    for (int i = 0; dlss_on && i < 5; i++)
-        if (!strcmp(m, dlss[i].name)) dk = dlss[i].k;
-    if (dk && dlss_dll()) {
+    const double dk = dlss_share(cfg_value("TOTK_DLSS"));
+    if (dk) {
         k = dk;
     } else {
         const char *s = cfg_value("TOTK_RENDER_SCALE");

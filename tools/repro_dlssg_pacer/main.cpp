@@ -8,6 +8,7 @@
 #include <sl_security.h>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -68,7 +69,9 @@ struct Probe {
     VkBuffer readback{};
     VkDeviceMemory memory{};
     void* pixels{};
-    bool proxy{}, initialized{}, mailbox{}, present_ids{}, stress{};
+    VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    bool proxy{}, initialized{}, present_ids{}, stress{};
+    bool pacer_fences{};
 
     ~Probe() {
         if (device && idle) idle(device);
@@ -78,12 +81,12 @@ struct Probe {
             if (fence) vkDestroyFence(device, fence, nullptr);
             if (available) vkDestroySemaphore(device, available, nullptr);
         }
-        if (initialized) shutdown();
-        if (device) vkDestroyDevice(device, nullptr);
         if (surface) {
             auto destroy = reinterpret_cast<PFN_vkDestroySurfaceKHR>(instance_proc(instance, "vkDestroySurfaceKHR"));
             destroy(instance, surface, nullptr);
         }
+        if (initialized) shutdown();
+        if (device) vkDestroyDevice(device, nullptr);
         if (messenger) {
             auto destroy = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
                 vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
@@ -129,17 +132,18 @@ struct Probe {
     }
 
     void initialize_device() {
-        const char* layers[] = {"VK_LAYER_KHRONOS_validation"};
+        const char* layers[] = {"VK_LAYER_TOTK_pacer_fences", "VK_LAYER_KHRONOS_validation"};
         const char* extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
-                                    VK_EXT_DEBUG_UTILS_EXTENSION_NAME};
+                                    VK_EXT_DEBUG_UTILS_EXTENSION_NAME, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
+                                    VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME};
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "Streamline pacer reproduction";
         app.apiVersion = VK_API_VERSION_1_3;
         VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         info.pApplicationInfo = &app;
-        info.enabledLayerCount = 1;
-        info.ppEnabledLayerNames = layers;
-        info.enabledExtensionCount = 3;
+        info.enabledLayerCount = pacer_fences ? 2 : 1;
+        info.ppEnabledLayerNames = layers + (pacer_fences ? 0 : 1);
+        info.enabledExtensionCount = pacer_fences ? 5 : 3;
         info.ppEnabledExtensionNames = extensions;
         auto create = reinterpret_cast<PFN_vkCreateInstance>(instance_proc(nullptr, "vkCreateInstance"));
         check(create(&info, nullptr, &instance), "vkCreateInstance with validation");
@@ -207,7 +211,10 @@ struct Probe {
         std::printf("GPU %s, driver %s, Vulkan %u.%u.%u\n", properties.properties.deviceName, driver.driverInfo,
             VK_API_VERSION_MAJOR(properties.properties.apiVersion), VK_API_VERSION_MINOR(properties.properties.apiVersion),
             VK_API_VERSION_PATCH(properties.properties.apiVersion));
-        VkPhysicalDevicePresentIdFeaturesKHR ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
+        VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR maintenance{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR};
+        VkPhysicalDevicePresentIdFeaturesKHR ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
+            pacer_fences ? &maintenance : nullptr};
         VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &ids};
         VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
         VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v12};
@@ -237,7 +244,12 @@ struct Probe {
             device_extensions.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
             present_ids = true;
             if (has(VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) device_extensions.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
-        } else v13.pNext = nullptr;
+        } else v13.pNext = pacer_fences ? &maintenance : nullptr;
+        if (pacer_fences) {
+            require(maintenance.swapchainMaintenance1 && has(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME),
+                "VK_KHR_swapchain_maintenance1 present fences");
+            device_extensions.push_back(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+        }
         float priority = 1;
         VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         queue_info.queueFamilyIndex = family;
@@ -338,7 +350,14 @@ struct Probe {
         info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
         info.preTransform = caps.currentTransform;
         info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-        info.presentMode = mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
+        uint32_t mode_count = 0;
+        check(vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, &mode_count, nullptr), "present mode count");
+        std::vector<VkPresentModeKHR> modes(mode_count);
+        check(vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, &mode_count, modes.data()), "present modes");
+        bool mode_supported = false;
+        for (auto mode : modes) mode_supported |= mode == present_mode;
+        require(mode_supported, "requested present mode is unsupported");
+        info.presentMode = present_mode;
         info.clipped = VK_TRUE;
         check(create_swapchain(device, &info, nullptr, &swapchain), "create swapchain");
         check(get_images(device, swapchain, &n, nullptr), "swapchain image count");
@@ -366,7 +385,9 @@ struct Probe {
         check(vkAllocateMemory(device, &allocate, nullptr, &memory), "readback memory");
         check(vkBindBufferMemory(device, readback, memory, 0), "bind readback");
         check(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &pixels), "map readback");
-        std::printf("swapchain %ux%u, %u images, %s\n", extent.width, extent.height, n, mailbox ? "MAILBOX" : "FIFO");
+        const char* mode_name = present_mode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX" :
+                                present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE" : "FIFO";
+        std::printf("swapchain %ux%u, %u images, %s\n", extent.width, extent.height, n, mode_name);
     }
 
     void frame(unsigned number) {
@@ -445,39 +466,47 @@ struct Probe {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    bool native = false, unloaded = false, mailbox = false, stress = false;
+    bool native = false, unloaded = false, stress = false, pacer_fences = false;
+    VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--native")) native = true;
         else if (!std::strcmp(argv[i], "--unloaded")) unloaded = true;
-        else if (!std::strcmp(argv[i], "--mailbox")) mailbox = true;
+        else if (!std::strcmp(argv[i], "--mailbox")) present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+        else if (!std::strcmp(argv[i], "--immediate")) present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
         else if (!std::strcmp(argv[i], "--stress")) stress = true;
+        else if (!std::strcmp(argv[i], "--pacer-fences")) pacer_fences = true;
         else return 2;
     }
     if (native && unloaded) return 2;
     int result = 0;
     try {
         Probe probe;
-        probe.mailbox = mailbox;
+        probe.present_mode = present_mode;
         probe.stress = stress;
+        probe.pacer_fences = pacer_fences;
         probe.initialize_streamline(native);
         probe.initialize_device();
         probe.configure(native, unloaded);
         probe.rebuild();
-        for (unsigned frame = 0; frame < 300; ++frame) {
+        const char* frames_option = std::getenv("TOTK_PACER_FRAMES");
+        const unsigned frames = frames_option ? std::stoul(frames_option) : 300;
+        require(frames >= 300 && frames % 150 == 0, "frame count must be a multiple of 150, at least 300");
+        for (unsigned frame = 0; frame < frames; ++frame) {
             MSG message;
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
-            if (frame == 150) {
-                SetWindowPos(probe.window, nullptr, 0, 0, 960, 600, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            if (frame && frame % 150 == 0) {
+                const bool small = (frame / 150) % 2 != 0;
+                SetWindowPos(probe.window, nullptr, 0, 0, small ? 960 : 1936, small ? 600 : 1119,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
                 probe.rebuild();
             }
             probe.frame(frame);
         }
         check(probe.idle(probe.device), "final device drain");
-        std::puts(stress ? "300 stress presents, resize and GPU drain completed" :
-                           "300 pixel-checked presents, resize and GPU drain completed");
+        std::printf("%u %s presents, resize and GPU drain completed\n", frames, stress ? "stress" : "pixel-checked");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAILED: %s\n", error.what());
         result = 2;

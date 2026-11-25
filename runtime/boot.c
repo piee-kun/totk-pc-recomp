@@ -310,7 +310,7 @@ void rt_frame_presented(const tex_t *t, uint64_t n) {
     vk_pipeline_save();   // no-op without the Vulkan back end
     playtime_save();
     prof_write();
-    if (dlssg_tag_diagnostics()) {
+    if (dlssg_tag_diagnostics() || dlssg_runtime_session()) {
         // The timed boot exit leaves guest allocations to process teardown. Release the
         // interposed swapchain and shut down Streamline before Windows unloads the DLLs.
         vk_present_drain();

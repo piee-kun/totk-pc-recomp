@@ -10,6 +10,7 @@ int dlssg_valid_mode(const char *mode);
 int dlssg_policy_selftest(void);
 int dlssg_lifecycle_selftest(void);
 int dlssg_activation_available(void);
+int dlssg_experimental_pacer_fences(void);
 int dlssg_start_runtime(const char *command_line_mode);
 int dlssg_runtime_session(void);
 unsigned dlssg_max_multiplier(void);

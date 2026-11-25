@@ -2,12 +2,12 @@
 #include <cstring>
 #include <cmath>
 #include <atomic>
+#include <cstdlib>
 
 namespace {
 std::atomic<unsigned> supported_intermediates{}, planned_multiplier{1};
 std::atomic<int> command_line_choice{-2};
 std::atomic<bool> failure_latched{};
-constexpr bool pacer_validated = false;  // Issue #112. Change only after a supported runtime passes active validation.
 
 struct LifecycleOps {
     void *context;
@@ -141,7 +141,16 @@ extern "C" int dlssg_policy_selftest(void) {
     return ok && dlssg_planned_multiplier() == 1;
 }
 
-extern "C" int dlssg_activation_available(void) { return pacer_validated; }
+extern "C" int dlssg_experimental_pacer_fences(void) {
+#if defined(_WIN32) && defined(TOTK_WITH_STREAMLINE)
+    const char *flag = std::getenv("TOTK_EXPERIMENTAL_DLSSG_FENCES");
+    return flag && !std::strcmp(flag, "1");
+#else
+    return 0;
+#endif
+}
+
+extern "C" int dlssg_activation_available(void) { return dlssg_experimental_pacer_fences(); }
 extern "C" unsigned dlssg_max_multiplier(void) {
     const unsigned maximum = supported_intermediates.load(std::memory_order_relaxed);
     return maximum < 5 ? maximum + 1 : 6;
@@ -234,7 +243,7 @@ extern "C" int dlssg_valid_mode(const char *mode) {
 }
 
 extern "C" const char *dlssg_unavailable_reason(void) {
-    if (!pacer_validated)
+    if (!dlssg_activation_available())
         return "Auto and 2x–6x are unavailable because the NVIDIA Vulkan frame pacing path is blocked.";
     if (failure_latched.load(std::memory_order_relaxed))
         return "Frame Generation stopped after a runtime failure. Select Off before trying again.";
@@ -654,6 +663,7 @@ bool make_constants(const DlssgTagFrame& frame, sl::Constants& constants) {
     constants.cameraFOV = float(2 * std::atan(1 / current.projection.m[1][1]));
     constants.cameraAspectRatio = float(current.projection.m[1][1] / current.projection.m[0][0]);
     constants.jitterOffset = {frame.jitter[0], frame.jitter[1]};
+    constants.cameraPinholeOffset = {0.0f, 0.0f};
     constants.mvecScale = {frame.motion_scale[0], frame.motion_scale[1]};
     constants.depthInverted = sl::Boolean::eFalse;
     constants.cameraMotionIncluded = sl::Boolean::eTrue;
@@ -766,7 +776,7 @@ extern "C" int dlssg_query_completion(DlssgCompletion *completion) {
     sl::DLSSGState state{};
     if (reinterpret_cast<PFun_slDLSSGGetState*>(entry)(sl::ViewportHandle{0}, state, nullptr) != sl::Result::eOk)
         return 0;
-    sdk_presents += state.numFramesActuallyPresented;
+    if (runtime_session && dlssg_uses_proxy_swapchain()) sdk_presents += state.numFramesActuallyPresented;
     sdk_status = static_cast<uint32_t>(state.status);
     *completion = {reinterpret_cast<VkSemaphore>(state.inputsProcessingCompletionFence),
                    state.lastPresentInputsProcessingCompletionFenceValue};

@@ -1,0 +1,12 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_TOTK_pacer_fences",
+        "type": "GLOBAL",
+        "library_path": "./pacer_fences.dll",
+        "api_version": "1.3.0",
+        "implementation_version": "1",
+        "functions": { "vkNegotiateLoaderLayerInterfaceVersion": "totkNegotiateLayer" },
+        "description": "Experimental Streamline pacer present fences for the standalone reproduction"
+    }
+}

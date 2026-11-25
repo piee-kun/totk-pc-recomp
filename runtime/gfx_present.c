@@ -551,12 +551,27 @@ static void flip_locked(VkTemporalFrame *frame, uint64_t gpu_value) {
     DlssgCompletion completion = {0};
     const int state_ok = dlssg_note_present(token, (int)r, &completion);
     if (external_use) {
-        // Even a failed present may have queued SDK work. Only accept an SDK milestone
-        // advanced by this call. If it cannot be established, stop with the images alive.
-        if (!state_ok || !new_input_completion(previous, completion))
+        if (!state_ok)
             rt_fatal("DLSS-G: frame %llu present result %d did not provide a new input completion",
                      (unsigned long long)g_flip_frame, (int)r);
-        retain_inputs(frame, gpu_value, completion);
+        if (new_input_completion(previous, completion)) {
+            retain_inputs(frame, gpu_value, completion);
+        } else if (dlssg_experimental_pacer_fences()) {
+            static unsigned drained;
+            vk_queue_lock();
+            plat_rmutex_lock(&g_swapchain_calls);
+            VkResult idle = dlssg_present_dispatch()->device_wait_idle(vk_ctx()->device);
+            plat_rmutex_unlock(&g_swapchain_calls);
+            vk_queue_unlock();
+            if (idle != VK_SUCCESS)
+                rt_fatal("DLSS-G: could not drain SDK inputs for frame %llu (%d)",
+                         (unsigned long long)g_flip_frame, (int)idle);
+            if (++drained <= 12 || drained % 120 == 0)
+                rt_log("DLSS-G retirement: frame %llu drained via Streamline device idle; no new SDK milestone (%u drains)",
+                       (unsigned long long)g_flip_frame, drained);
+        } else {
+            rt_fatal("DLSS-G: frame %llu did not provide a new input completion", (unsigned long long)g_flip_frame);
+        }
     }
     static unsigned logged_lifecycle;
     if (token && logged_lifecycle < 12 && frame_step_world_us() >= 0) {
@@ -641,7 +656,14 @@ static int build_swapchain(void) {
 
     vk_queue_lock();
     plat_rmutex_lock(&g_swapchain_calls);
-    dlssg_present_dispatch()->device_wait_idle(c->device);
+    const DlssgPresentDispatch *dispatch = dlssg_present_dispatch();
+    VkResult r = dispatch->device_wait_idle(c->device);
+    if (r != VK_SUCCESS) {
+        rt_log("gfx: swapchain drain failed (%d)", (int)r);
+        plat_rmutex_unlock(&g_swapchain_calls);
+        vk_queue_unlock();
+        return 0;
+    }
     VkSwapchainKHR old = g_sc;
     VkSwapchainCreateInfoKHR ci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = g_surface, .minImageCount = count,
@@ -651,27 +673,28 @@ static int build_swapchain(void) {
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pick_present_mode(c->phys), .clipped = VK_TRUE,
         .oldSwapchain = old};
-    VkResult r = dlssg_present_dispatch()->create_swapchain(c->device, &ci, NULL, &g_sc);
-    if (r != VK_SUCCESS) {
-        rt_log("gfx: vkCreateSwapchainKHR failed (%d)", (int)r);
-        g_sc = old;
-        plat_rmutex_unlock(&g_swapchain_calls);
-        vk_queue_unlock();
-        return 0;
-    }
+    VkSwapchainKHR next = VK_NULL_HANDLE;
+    r = dispatch->create_swapchain(c->device, &ci, NULL, &next);
+    // Vulkan retires oldSwapchain even if replacement creation fails.
     for (uint32_t i = 0; i < g_sc_n; i++) {
         vkDestroySemaphore(c->device, g_render_done[i], NULL);
         if (g_sc_view[i]) vkDestroyImageView(c->device, g_sc_view[i], NULL);
         g_sc_view[i] = VK_NULL_HANDLE;
     }
-    if (old) dlssg_present_dispatch()->destroy_swapchain(c->device, old, NULL);
+    if (old) dispatch->destroy_swapchain(c->device, old, NULL);
+    g_sc_n = 0;
+    g_sc = r == VK_SUCCESS ? next : VK_NULL_HANDLE;
+    if (r != VK_SUCCESS) {
+        rt_log("gfx: vkCreateSwapchainKHR failed (%d)", (int)r);
+        plat_rmutex_unlock(&g_swapchain_calls);
+        vk_queue_unlock();
+        return 0;
+    }
     g_sc_fmt = sf.format;
     g_sc_hdr = hdr;
     vk_hdr_set_active(hdr);
     if (hdr) vk_hdr_metadata(g_sc, 1);
     g_sc_ext = ext;
-    const DlssgPresentDispatch *dispatch = dlssg_present_dispatch();
-    g_sc_n = 0;
     r = dispatch->get_swapchain_images(c->device, g_sc, &g_sc_n, NULL);
     if (r == VK_SUCCESS && g_sc_n && g_sc_n <= MAX_IMAGES)
         r = dispatch->get_swapchain_images(c->device, g_sc, &g_sc_n, g_sc_img);
@@ -982,7 +1005,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         dlssg_sync_feature(&host_lifecycle, 1) != 1)
         rt_fatal("DLSS-G: could not restore safe presentation after a feature transition");
     if (!g_sc || plat_cas32(&g_dirty, 0, 0)) {
-        if (!wsys_minimized() && !create_swapchain() && !g_sc) goto out;
+        if (!wsys_minimized() && !create_swapchain()) goto out;
     }
     if (wsys_minimized() || !g_sc) goto out;
 

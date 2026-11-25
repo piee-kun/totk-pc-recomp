@@ -1,0 +1,327 @@
+#include <vulkan/vk_layer.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+constexpr char pacer_semaphore_name[] = "nv.sl.dlss_g.cmdCtx.pacer.present-semaphore";
+
+struct Instance {
+    PFN_vkGetInstanceProcAddr proc;
+    PFN_GetPhysicalDeviceProcAddr physical_proc;
+};
+
+struct PendingPresent {
+    VkSwapchainKHR swapchain;
+    VkFence fence;
+    std::vector<VkSemaphore> semaphores;
+};
+
+struct Device {
+    VkDevice handle{};
+    PFN_vkGetDeviceProcAddr proc{};
+    std::mutex names_mutex;
+    std::unordered_set<VkSemaphore> pacer_semaphores;
+    std::mutex present_mutex;
+    std::vector<PendingPresent> pending;
+    unsigned presents{}, reuse_waits{}, teardown_waits{};
+    bool enabled{};
+
+    template<class Function> Function next(const char* name) const {
+        return reinterpret_cast<Function>(proc(handle, name));
+    }
+
+    bool is_pacer(VkSemaphore semaphore) {
+        std::lock_guard lock(names_mutex);
+        return pacer_semaphores.contains(semaphore);
+    }
+
+    template<class Match> VkResult drain(Match match, unsigned& count) {
+        auto wait = next<PFN_vkWaitForFences>("vkWaitForFences");
+        auto destroy = next<PFN_vkDestroyFence>("vkDestroyFence");
+        VkResult status = VK_SUCCESS;
+        for (auto item = pending.begin(); item != pending.end();) {
+            if (!match(*item)) {
+                ++item;
+                continue;
+            }
+            const VkResult result = wait(handle, 1, &item->fence, VK_TRUE, UINT64_MAX);
+            if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) return result;
+            if (result == VK_ERROR_DEVICE_LOST) status = result;
+            destroy(handle, item->fence, nullptr);
+            item = pending.erase(item);
+            ++count;
+        }
+        return status;
+    }
+
+    VkResult drain_semaphore(VkSemaphore semaphore, unsigned& count) {
+        return drain([&](const PendingPresent& item) {
+            return std::find(item.semaphores.begin(), item.semaphores.end(), semaphore) != item.semaphores.end();
+        }, count);
+    }
+};
+
+std::mutex dispatch_mutex;
+std::unordered_map<void*, Instance> instances;
+std::unordered_map<void*, std::unique_ptr<Device>> devices;
+
+template<class Handle> void* key(Handle handle) {
+    return *reinterpret_cast<void* const*>(handle);
+}
+
+template<class Handle> Instance instance_for(Handle handle) {
+    std::lock_guard lock(dispatch_mutex);
+    return instances.at(key(handle));
+}
+
+template<class Handle> Device& device_for(Handle handle) {
+    std::lock_guard lock(dispatch_mutex);
+    return *devices.at(key(handle));
+}
+
+template<class Link, class Info> Link* layer_link(const Info* info, VkStructureType type) {
+    for (auto node = static_cast<const VkBaseInStructure*>(info->pNext); node; node = node->pNext) {
+        if (node->sType != type) continue;
+        auto link = reinterpret_cast<const Link*>(node);
+        if (link->function == VK_LAYER_LINK_INFO) return const_cast<Link*>(link);
+    }
+    return nullptr;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo* info,
+    const VkAllocationCallbacks* allocator, VkInstance* instance) {
+    auto link = layer_link<VkLayerInstanceCreateInfo>(info, VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO);
+    if (!link || !link->u.pLayerInfo) return VK_ERROR_INITIALIZATION_FAILED;
+    const Instance dispatch{link->u.pLayerInfo->pfnNextGetInstanceProcAddr,
+        link->u.pLayerInfo->pfnNextGetPhysicalDeviceProcAddr};
+    auto create = reinterpret_cast<PFN_vkCreateInstance>(dispatch.proc(nullptr, "vkCreateInstance"));
+    link->u.pLayerInfo = link->u.pLayerInfo->pNext;
+    const VkResult result = create(info, allocator, instance);
+    if (result == VK_SUCCESS) {
+        std::lock_guard lock(dispatch_mutex);
+        instances.emplace(key(*instance), dispatch);
+    }
+    return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL destroy_instance(VkInstance instance, const VkAllocationCallbacks* allocator) {
+    auto dispatch = instance_for(instance);
+    {
+        std::lock_guard lock(dispatch_mutex);
+        instances.erase(key(instance));
+    }
+    reinterpret_cast<PFN_vkDestroyInstance>(dispatch.proc(instance, "vkDestroyInstance"))(instance, allocator);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
+    const VkAllocationCallbacks* allocator, VkDevice* device) {
+    auto link = layer_link<VkLayerDeviceCreateInfo>(info, VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO);
+    if (!link || !link->u.pLayerInfo) return VK_ERROR_INITIALIZATION_FAILED;
+    auto next = link->u.pLayerInfo;
+    auto create = reinterpret_cast<PFN_vkCreateDevice>(next->pfnNextGetInstanceProcAddr(nullptr, "vkCreateDevice"));
+    auto state = std::make_unique<Device>();
+    state->proc = next->pfnNextGetDeviceProcAddr;
+    bool extension = false;
+    for (uint32_t index = 0; index < info->enabledExtensionCount; ++index) {
+        const char* name = info->ppEnabledExtensionNames[index];
+        extension |= std::strcmp(name, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) == 0 ||
+            std::strcmp(name, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) == 0;
+    }
+    for (auto node = static_cast<const VkBaseInStructure*>(info->pNext); node; node = node->pNext) {
+        if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR)
+            state->enabled = extension &&
+                reinterpret_cast<const VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR*>(node)->swapchainMaintenance1;
+    }
+    link->u.pLayerInfo = next->pNext;
+    const VkResult result = create(physical, info, allocator, device);
+    if (result == VK_SUCCESS) {
+        state->handle = *device;
+        std::fprintf(stderr, "pacer fences: maintenance1 %s\n", state->enabled ? "enabled" : "disabled");
+        std::lock_guard lock(dispatch_mutex);
+        devices.emplace(key(*device), std::move(state));
+    }
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL set_name(VkDevice device, const VkDebugUtilsObjectNameInfoEXT* info) {
+    auto& state = device_for(device);
+    const auto result = state.next<PFN_vkSetDebugUtilsObjectNameEXT>("vkSetDebugUtilsObjectNameEXT")(device, info);
+    if (result == VK_SUCCESS && state.enabled && info->objectType == VK_OBJECT_TYPE_SEMAPHORE &&
+        info->pObjectName && std::strcmp(info->pObjectName, pacer_semaphore_name) == 0) {
+        std::lock_guard lock(state.names_mutex);
+        state.pacer_semaphores.insert(reinterpret_cast<VkSemaphore>(info->objectHandle));
+    }
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* info) {
+    auto& state = device_for(queue);
+    auto next = state.next<PFN_vkQueuePresentKHR>("vkQueuePresentKHR");
+    PendingPresent item{};
+    if (state.enabled) {
+        for (uint32_t index = 0; index < info->waitSemaphoreCount; ++index) {
+            if (state.is_pacer(info->pWaitSemaphores[index])) item.semaphores.push_back(info->pWaitSemaphores[index]);
+        }
+    }
+    if (item.semaphores.empty()) return next(queue, info);
+    if (info->swapchainCount != 1) return VK_ERROR_INITIALIZATION_FAILED;
+    for (auto node = static_cast<const VkBaseInStructure*>(info->pNext); node; node = node->pNext) {
+        if (node->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR) return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    item.swapchain = info->pSwapchains[0];
+    const VkFenceCreateInfo create_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    const VkResult allocated = state.next<PFN_vkCreateFence>("vkCreateFence")(state.handle, &create_info, nullptr, &item.fence);
+    if (allocated != VK_SUCCESS) return allocated;
+
+    std::lock_guard lock(state.present_mutex);
+    VkSwapchainPresentFenceInfoKHR fence_info{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR, info->pNext, 1, &item.fence};
+    VkPresentInfoKHR fenced = *info;
+    fenced.pNext = &fence_info;
+    const VkResult result = next(queue, &fenced);
+    switch (result) {
+        case VK_SUCCESS:
+        case VK_SUBOPTIMAL_KHR:
+        case VK_ERROR_OUT_OF_DATE_KHR:
+        case VK_ERROR_SURFACE_LOST_KHR:
+        case VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT:
+        case VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT:
+            state.pending.push_back(std::move(item));
+            ++state.presents;
+            break;
+        default:
+            state.next<PFN_vkDestroyFence>("vkDestroyFence")(state.handle, item.fence, nullptr);
+    }
+    return result;
+}
+
+template<class Submit, class Signals, class Call>
+VkResult submit_guarded(VkQueue queue, uint32_t count, const Submit* submits, Signals signals, Call call) {
+    auto& state = device_for(queue);
+    std::vector<VkSemaphore> targets;
+    if (state.enabled) {
+        for (uint32_t index = 0; index < count; ++index) signals(submits[index], [&](VkSemaphore signal) {
+            if (state.is_pacer(signal)) targets.push_back(signal);
+        });
+    }
+    if (targets.empty()) return call(state);
+    std::lock_guard lock(state.present_mutex);
+    for (auto signal : targets) {
+        const VkResult result = state.drain_semaphore(signal, state.reuse_waits);
+        if (result != VK_SUCCESS) return result;
+    }
+    return call(state);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL submit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+    return submit_guarded(queue, count, submits, [](const VkSubmitInfo& info, auto signal) {
+        for (uint32_t index = 0; index < info.signalSemaphoreCount; ++index) signal(info.pSignalSemaphores[index]);
+    }, [&](Device& state) { return state.next<PFN_vkQueueSubmit>("vkQueueSubmit")(queue, count, submits, fence); });
+}
+
+template<bool Khr>
+VKAPI_ATTR VkResult VKAPI_CALL submit2(VkQueue queue, uint32_t count, const VkSubmitInfo2* submits, VkFence fence) {
+    return submit_guarded(queue, count, submits, [](const VkSubmitInfo2& info, auto signal) {
+        for (uint32_t index = 0; index < info.signalSemaphoreInfoCount; ++index) signal(info.pSignalSemaphoreInfos[index].semaphore);
+    }, [&](Device& state) {
+        return state.next<PFN_vkQueueSubmit2>(Khr ? "vkQueueSubmit2KHR" : "vkQueueSubmit2")(queue, count, submits, fence);
+    });
+}
+
+VKAPI_ATTR void VKAPI_CALL destroy_semaphore(VkDevice device, VkSemaphore semaphore, const VkAllocationCallbacks* allocator) {
+    auto& state = device_for(device);
+    if (state.is_pacer(semaphore)) {
+        std::lock_guard lock(state.present_mutex);
+        const auto result = state.drain_semaphore(semaphore, state.teardown_waits);
+        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) std::abort();
+        std::lock_guard names_lock(state.names_mutex);
+        state.pacer_semaphores.erase(semaphore);
+    }
+    state.next<PFN_vkDestroySemaphore>("vkDestroySemaphore")(device, semaphore, allocator);
+}
+
+VKAPI_ATTR void VKAPI_CALL destroy_swapchain(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* allocator) {
+    auto& state = device_for(device);
+    {
+        std::lock_guard lock(state.present_mutex);
+        const auto result = state.drain([&](const PendingPresent& item) { return item.swapchain == swapchain; },
+            state.teardown_waits);
+        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) std::abort();
+        if (state.presents) std::fprintf(stderr, "pacer fences: swapchain destroyed, cumulative presents=%u reuse=%u teardown=%u\n",
+            state.presents, state.reuse_waits, state.teardown_waits);
+    }
+    state.next<PFN_vkDestroySwapchainKHR>("vkDestroySwapchainKHR")(device, swapchain, allocator);
+}
+
+VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device, const VkAllocationCallbacks* allocator) {
+    auto& state = device_for(device);
+    while (!state.pending.empty()) {
+        const auto result = state.drain([](const PendingPresent&) { return true; }, state.teardown_waits);
+        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) std::abort();
+    }
+    if (state.enabled) std::fprintf(stderr, "pacer fences: presents=%u reuse=%u teardown=%u\n",
+        state.presents, state.reuse_waits, state.teardown_waits);
+    const auto destroy = state.next<PFN_vkDestroyDevice>("vkDestroyDevice");
+    {
+        std::lock_guard lock(dispatch_mutex);
+        devices.erase(key(device));
+    }
+    destroy(device, allocator);
+}
+
+PFN_vkVoidFunction device_hook(const char* name) {
+#define HOOK(vulkan, local) if (!std::strcmp(name, #vulkan)) return reinterpret_cast<PFN_vkVoidFunction>(local)
+    HOOK(vkDestroyDevice, destroy_device);
+    HOOK(vkQueuePresentKHR, present);
+    HOOK(vkQueueSubmit, submit);
+    HOOK(vkQueueSubmit2, submit2<false>);
+    HOOK(vkQueueSubmit2KHR, submit2<true>);
+    HOOK(vkDestroySwapchainKHR, destroy_swapchain);
+    HOOK(vkDestroySemaphore, destroy_semaphore);
+    HOOK(vkSetDebugUtilsObjectNameEXT, set_name);
+    return nullptr;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL device_proc(VkDevice device, const char* name) {
+    HOOK(vkGetDeviceProcAddr, device_proc);
+    if (!device) return nullptr;
+    const auto next = device_for(device).proc(device, name);
+    if (!next) return nullptr;
+    const auto hook = device_hook(name);
+    return hook ? hook : next;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL instance_proc(VkInstance instance, const char* name) {
+    HOOK(vkGetInstanceProcAddr, instance_proc);
+    HOOK(vkCreateInstance, create_instance);
+    if (!instance) return nullptr;
+    HOOK(vkGetDeviceProcAddr, device_proc);
+    HOOK(vkDestroyInstance, destroy_instance);
+    HOOK(vkCreateDevice, create_device);
+#undef HOOK
+    const auto next = instance_for(instance).proc(instance, name);
+    const auto hook = device_hook(name);
+    return next && hook ? hook : next;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL physical_proc(VkInstance instance, const char* name) {
+    const auto next = instance_for(instance).physical_proc;
+    return next ? next(instance, name) : nullptr;
+}
+}
+
+extern "C" __declspec(dllexport) VKAPI_ATTR VkResult VKAPI_CALL
+totkNegotiateLayer(VkNegotiateLayerInterface* info) {
+    if (info->loaderLayerInterfaceVersion < 2) return VK_ERROR_INITIALIZATION_FAILED;
+    info->loaderLayerInterfaceVersion = 2;
+    info->pfnGetInstanceProcAddr = instance_proc;
+    info->pfnGetDeviceProcAddr = device_proc;
+    info->pfnGetPhysicalDeviceProcAddr = physical_proc;
+    return VK_SUCCESS;
+}

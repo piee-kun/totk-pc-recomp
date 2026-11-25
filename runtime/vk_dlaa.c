@@ -58,6 +58,7 @@ typedef NgxResult (*PFN_DestroyParams)(NgxParam *);
 typedef NgxResult (*PFN_Create)(VkCommandBuffer, int feature, NgxParam *, NgxHandle **);
 typedef NgxResult (*PFN_Evaluate)(VkCommandBuffer, const NgxHandle *, const NgxParam *, void *callback);
 typedef NgxResult (*PFN_Release)(NgxHandle *);
+typedef NgxResult (*PFN_Shutdown)(VkDevice);
 
 static struct {
     void *core;   // the NGX core library (an HMODULE on Windows)
@@ -68,7 +69,8 @@ static struct {
     PFN_Create create;
     PFN_Evaluate evaluate;
     PFN_Release release;
-    int tried, loaded, available;
+    PFN_Shutdown shutdown;
+    int tried, loaded, initialized, available;
     int wanted;   // -1 not read yet
 } N = {.wanted = -1};
 
@@ -137,8 +139,10 @@ static int core_load(void) {
     FN(create, "NVSDK_NGX_VULKAN_CreateFeature");
     FN(evaluate, "NVSDK_NGX_VULKAN_EvaluateFeature");
     FN(release, "NVSDK_NGX_VULKAN_ReleaseFeature");
+    FN(shutdown, "NVSDK_NGX_VULKAN_Shutdown1");
 #undef FN
-    if (!N.init || !N.req_ext || !N.caps || !N.alloc_params || !N.create || !N.evaluate || !N.release) {
+    if (!N.init || !N.req_ext || !N.caps || !N.alloc_params || !N.destroy_params ||
+        !N.create || !N.evaluate || !N.release || !N.shutdown) {
         rt_log("dlaa: the NGX core %s lacks Vulkan entry points: DLAA off", path);
         return 0;
     }
@@ -187,7 +191,7 @@ static int vtable_ok(void) {
     p_setp(p, "TotK.Test.P", (void *)p);
     int ok = p_geti(p, "TotK.Test.I", &i) && i == -12345 && p_getu(p, "TotK.Test.U", &u) && u == 4000000000u &&
              p_getf(p, "TotK.Test.F", &f) && f == 1.25f && p_getp(p, "TotK.Test.P", &v) && v == (void *)p;
-    if (N.destroy_params) N.destroy_params(p);
+    N.destroy_params(p);
     if (!ok) rt_log("dlaa: NGX parameter layout check failed (i=%d u=%u f=%g p=%p): DLAA off", i, u, f, v);
     return ok;
 }
@@ -208,12 +212,14 @@ void vk_dlaa_init(void) {
         rt_log("dlaa: NGX init failed (%08x): DLAA off", (unsigned)r);
         return;
     }
+    N.initialized = 1;
     if (!vtable_ok()) return;
     NgxParam *caps = NULL;
     int avail = 0, driver = 0;
     if (NGX_OK(N.caps(&caps)) && caps) {
         p_geti(caps, "SuperSampling.Available", &avail);
         p_geti(caps, "SuperSampling.NeedsUpdatedDriver", &driver);
+        N.destroy_params(caps);
     }
     N.available = avail != 0;
     rt_log("dlaa: NGX up; DLSS %s%s", avail ? "available" : "NOT available (is " DLSS_MODEL " next to the executable?)",
@@ -324,9 +330,10 @@ static int image2d(uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage, 
     return vkCreateImageView(c->device, &vi, NULL, view) == VK_SUCCESS;
 }
 
-static void free_size(struct Size *e) {
+static void free_size(struct Size *e, int wait) {
     const VkCtx *c = vk_ctx();
-    vkDeviceWaitIdle(c->device);   // a third scene size: the evicted images may still be in flight
+    if (wait) vkDeviceWaitIdle(c->device);   // the evicted images may still be in flight
+    if (e->feat) N.release(e->feat);
     if (e->out_view) vkDestroyImageView(c->device, e->out_view, NULL);
     if (e->mv_view) vkDestroyImageView(c->device, e->mv_view, NULL);
     if (e->out) vmaDestroyImage(c->vma, e->out, e->out_mem);
@@ -337,7 +344,6 @@ static void free_size(struct Size *e) {
         if (e->chars_view[i]) vkDestroyImageView(c->device, e->chars_view[i], NULL);
         if (e->chars[i]) vmaDestroyImage(c->vma, e->chars[i], e->chars_mem[i]);
     }
-    if (e->feat) N.release(e->feat);
     memset(e, 0, sizeof *e);
 }
 
@@ -354,7 +360,7 @@ static struct Size *size_for(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_
     }
     if (!e) {
         if (D.last == lru) D.last = NULL;
-        free_size(e = lru);
+        free_size(e = lru, 1);
     }
     VkImageUsageFlags u = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                           VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -895,14 +901,45 @@ fail:
     return 0;
 }
 
-static void free_snap(struct Snap *s) {
+static void free_snap(struct Snap *s, int wait) {
     const VkCtx *c = vk_ctx();
-    vkDeviceWaitIdle(c->device);   // a fourth size: the evicted images may still be in flight
+    if (wait) vkDeviceWaitIdle(c->device);   // the evicted images may still be in flight
     if (s->before_view) vkDestroyImageView(c->device, s->before_view, NULL);
     if (s->mask_view) vkDestroyImageView(c->device, s->mask_view, NULL);
     if (s->before) vmaDestroyImage(c->vma, s->before, s->before_mem);
     if (s->mask) vmaDestroyImage(c->vma, s->mask, s->mask_mem);
     memset(s, 0, sizeof *s);
+}
+
+void vk_dlaa_release(void) {
+    const VkCtx *c = vk_ctx();
+    for (size_t i = 0; i < sizeof D.sizes / sizeof *D.sizes; ++i) free_size(&D.sizes[i], 0);
+    for (int i = 0; i < SNAPS; ++i) free_snap(&R.s[i], 0);
+    if (D.params) N.destroy_params(D.params);
+    if (D.mv_pipe) vkDestroyPipeline(c->device, D.mv_pipe, NULL);
+    if (D.mv_layout) vkDestroyPipelineLayout(c->device, D.mv_layout, NULL);
+    if (D.mv_dsl) vkDestroyDescriptorSetLayout(c->device, D.mv_dsl, NULL);
+    if (D.mv_samp) vkDestroySampler(c->device, D.mv_samp, NULL);
+    if (D.camb) vmaDestroyBuffer(c->vma, D.camb, D.camb_mem);
+    if (D.mvm) vmaDestroyBuffer(c->vma, D.mvm, D.mvm_mem);
+    if (R.pipe) vkDestroyPipeline(c->device, R.pipe, NULL);
+    if (R.layout) vkDestroyPipelineLayout(c->device, R.layout, NULL);
+    if (R.dsl) vkDestroyDescriptorSetLayout(c->device, R.dsl, NULL);
+    if (T.pool) vkDestroyQueryPool(c->device, T.pool, NULL);
+    vk_dlaa_release_temporal(&temporal);
+    D = (typeof(D)){.mv_ok = -1, .cfg_seen = ~0u};
+    R = (typeof(R)){.ok = -1, .knob = -1};
+    T = (typeof(T)){.on = -1};
+    temporal_discontinuity = 1;
+    vk_dlaa_swap_img = NULL;
+    vk_dlaa_swap_view = VK_NULL_HANDLE;
+}
+
+void vk_dlaa_shutdown(VkDevice device) {
+    if (!N.initialized) return;
+    // Streamline may already have shut down a shared NGX core.
+    N.shutdown(device);
+    N.initialized = N.available = 0;
 }
 
 static struct Snap *snap_for(VkCommandBuffer cb, uint32_t w, uint32_t h, VkFormat f) {
@@ -913,11 +950,11 @@ static struct Snap *snap_for(VkCommandBuffer cb, uint32_t w, uint32_t h, VkForma
         if (!R.s[i].before && !e) e = &R.s[i];
         if (R.s[i].used < lru->used) lru = &R.s[i];
     }
-    if (!e) free_snap(e = lru);
+    if (!e) free_snap(e = lru, 1);
     VkImageUsageFlags u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!image2d(w, h, f, u, VK_IMAGE_ASPECT_COLOR_BIT, &e->before, &e->before_mem, &e->before_view) ||
         !image2d(w, h, VK_FORMAT_R8_UNORM, u | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &e->mask, &e->mask_mem, &e->mask_view)) {
-        free_snap(e);
+        free_snap(e, 1);
         return NULL;
     }
     VkImageMemoryBarrier2 ib[2];
@@ -1094,7 +1131,7 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     vk_exec_barrier(ex);   // what drew the scene is done (no pass is open here)
     if (D.preset_dirty) {   // another model: features are created with it, so every size gets a new one
         for (int i = 0; i < 3; i++)
-            if (D.sizes[i].out) free_size(&D.sizes[i]);
+            if (D.sizes[i].out) free_size(&D.sizes[i], 1);
         D.last = NULL, D.preset_dirty = 0;
     }
     struct Size *e = size_for(cb, w, h, ow, oh);

@@ -129,13 +129,25 @@ static void mesa_cache_beside_exe(void) {
 
 static int create_instance(void) {
     mesa_cache_beside_exe();
-    const char *ext[12];
+    const char *ext[14];
     uint32_t n_ext = (uint32_t)gfx_window_vk_extensions(ext, 7);
-    const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
+    const char *layers[] = {"VK_LAYER_TOTK_pacer_fences", "VK_LAYER_KHRONOS_validation"};
+    const int pacer_fences = dlssg_experimental_pacer_fences();
     int validate = cfg_bool("TOTK_VK_VALIDATION");
-    if (validate && !layer_present(layers[0])) {
-        rt_log("vk: TOTK_VK_VALIDATION set but %s is not installed; continuing without", layers[0]);
+    if (validate && !layer_present(layers[1])) {
+        rt_log("vk: TOTK_VK_VALIDATION set but %s is not installed; continuing without", layers[1]);
         validate = 0;
+    }
+    if (pacer_fences) {
+        if (!validate || !layer_present(layers[0]) ||
+            !instance_ext_present(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) ||
+            !instance_ext_present(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME) ||
+            !instance_ext_present(VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
+            rt_log("DLSS-G: experimental pacer fences require both Vulkan layers, validation and KHR surface maintenance");
+            return 0;
+        }
+        ext[n_ext++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
+        ext[n_ext++] = VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME;
     }
     const char *ar = cfg_get("TOTK_ADDR_REPORT");
     ab_want = !(ar && !strcmp(ar, "0")) && instance_ext_present(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
@@ -143,12 +155,13 @@ static int create_instance(void) {
     if (validate || ab_want) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
     if (vk_hdr_wanted() && instance_ext_present(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))   // HDR10 surface formats
         ext[n_ext++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
-    vk_dlaa_instance_exts(ext, &n_ext, 12);
+    vk_dlaa_instance_exts(ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "TotK Recomp",
                              .pEngineName = "TotK Recomp", .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
                                .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext,
-                               .enabledLayerCount = validate ? 1 : 0, .ppEnabledLayerNames = layers};
+                               .enabledLayerCount = pacer_fences ? 2 : validate ? 1 : 0,
+                               .ppEnabledLayerNames = layers + (pacer_fences ? 0 : 1)};
     rdoc_init();
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)dlssg_instance_proc(NULL, "vkCreateInstance");
     VkResult r = (create ? create : vkCreateInstance)(&ci, NULL, &g_vk.instance);
@@ -288,6 +301,7 @@ typedef struct {
     VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT fbl;
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR lr;
     VkPhysicalDevicePresentIdFeaturesKHR present_id;
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR maintenance;
     VkPhysicalDeviceAddressBindingReportFeaturesEXT abr;
 } FeatureChain;
 
@@ -296,7 +310,7 @@ static int create_device(void) {
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
-    const char *ext[52];
+    const char *ext[53];
     uint32_t n_ext = 0;
     for (size_t i = 0; i < sizeof k_required_ext / sizeof *k_required_ext; i++) ext[n_ext++] = k_required_ext[i];
 
@@ -365,6 +379,17 @@ static int create_device(void) {
             ext[n_ext++] = VK_NV_LOW_LATENCY_2_EXTENSION_NAME;
         }
     }
+    const int pacer_fences = dlssg_experimental_pacer_fences();
+    if (pacer_fences) {
+        if (!has_ext(ep, ne, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) {
+            rt_log("DLSS-G: experimental pacer fences require KHR swapchain maintenance");
+            free(ep);
+            free(c);
+            return 0;
+        }
+        ext[n_ext++] = VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
+        CHAIN(maintenance, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR);
+    }
     // Graphics pipeline library: chained last so it can be dropped again when vk_caps_gpl declines it.
     void **gpl_link = NULL;
     if (has_ext(ep, ne, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && has_ext(ep, ne, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
@@ -390,7 +415,8 @@ static int create_device(void) {
     }
     const VkPhysicalDeviceFeatures *h = &c->f2.features;
     const char *miss = NULL;
-    if (!c->f12.timelineSemaphore) miss = "timelineSemaphore";
+    if (pacer_fences && !c->maintenance.swapchainMaintenance1) miss = "swapchainMaintenance1";
+    else if (!c->f12.timelineSemaphore) miss = "timelineSemaphore";
     else if (!c->f13.dynamicRendering) miss = "dynamicRendering";
     else if (!c->f13.synchronization2) miss = "synchronization2";
     else if (!h->shaderStorageImageWriteWithoutFormat) miss = "shaderStorageImageWriteWithoutFormat";
@@ -471,14 +497,20 @@ static void destroy_all(void) {
     gfx_window_release_vk();
     if (g_vk.device) dlssg_present_dispatch()->device_wait_idle(g_vk.device);
     vk_headroom_stop();
-    if (g_ready) vk_mem_shutdown();
+    if (g_ready) {
+        vk_dlaa_release();
+        vk_mem_shutdown();
+    }
     if (g_vk.device) vk_astc_release();
     if (g_vk.device) vk_deswz_release();
     if (g_vk.device) vk_crumbs_release();
     if (g_vk.timeline) vkDestroySemaphore(g_vk.device, g_vk.timeline, NULL);
     if (g_vk.vma) vmaDestroyAllocator(g_vk.vma);
     dlssg_shutdown();
-    if (g_vk.device) vkDestroyDevice(g_vk.device, NULL);
+    if (g_vk.device) {
+        vk_dlaa_shutdown(g_vk.device);
+        vkDestroyDevice(g_vk.device, NULL);
+    }
     if (g_vk.messenger) {
         PFN_vkDestroyDebugUtilsMessengerEXT f =
             (PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(g_vk.instance, "vkDestroyDebugUtilsMessengerEXT");

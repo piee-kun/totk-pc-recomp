@@ -74,7 +74,113 @@ controls explain why a low-rate window test alone is insufficient to approve the
 runtime. FIFO also failed in the actual application probe, so it is not an accepted
 workaround.
 
-## Activation decision
+## Integration audit on 2026-11-09
+
+The standalone and game both call `slInit` before Vulkan instance creation and route
+instance and device creation through the interposer. This is the documented path
+where the interposer adds plugin-requested extensions, features and queues and the
+host does not need to call `slSetVulkanInfo`. The standalone log records the added
+graphics, compute and native optical-flow queues. The host uses its own graphics
+queue for rendering and presentation and the standalone checks that its family can
+present to the surface. The official Vulkan sample uses the interposer as its loader.
+[Manual Vulkan integration](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/docs/ProgrammingGuideManualHooking.md)
+· [NVIDIA sample](https://github.com/NVIDIA-RTX/Streamline_Sample)
+
+Both call the mandatory interposed Win32 surface, swapchain, acquire, present and
+device-idle APIs. The final submission waits on the acquire semaphore before using
+the acquired image and signals a binary semaphore indexed by that image. The host
+passes that semaphore to the present hook and fences reuse of its command buffers
+and acquire slots. Proxy images stay in `TRANSFER_SRC_OPTIMAL` for the pacer copy.
+The game serializes its presentation calls, sets generation Off before replacing an
+active swapchain, and drains pending input snapshots before their borrowed SDK
+timeline can be destroyed. The repro now destroys the hooked surface before
+`slShutdown`, which destroys the plugin manager that owns the surface-to-window
+mapping. The game also stops a resize on failed drain and clears the old swapchain
+if replacement creation fails, since Vulkan has already retired it.
+[DLSS-G Vulkan synchronization](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/docs/ProgrammingGuideDLSS_G.md#160-how-to-synchronize-the-host-app-and-streamline-when-using-vulkan)
+· [Interposer source](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/source/core/sl.interposer/vulkan/wrapper.cpp)
+· [Vulkan swapchain creation](https://docs.vulkan.org/refpages/latest/refpages/source/VkSwapchainCreateInfoKHR.html)
+
+With the same RTX 5080, 617.14 driver and signed Streamline runtime, all five
+standalone cases completed 300 presents, resize, drain and teardown in two
+runs. The layer reported 0 errors in native MAILBOX and 0 with the pacer
+unloaded. With the pacer loaded and generation Off it reported 2 to 6 in
+MAILBOX, 10 in FIFO (the layer's duplicate-message limit), and 2 to 4 in
+IMMEDIATE. To add the latter two checks to the default cases, include
+`stress-fifo` and `stress-immediate` in `-Modes`.
+
+A representative `VUID-vkQueueSubmit2-semaphore-03868` callback reports
+`nv.sl.dlss_g.cmdQ.pacer` signaling
+`nv.sl.dlss_g.cmdCtx.pacer.present-semaphore` for native image 1 after presenting
+native image 0 with the same semaphore, before reacquiring image 0. The host
+only controls the separate semaphores supplied to the proxy. Present IDs label
+presents and do not prove completion. A device drain also does not provide a
+per-present completion fence for unextended Vulkan WSI. The pacer needs to
+recycle its internal semaphore only after reacquiring the corresponding native
+image and waiting for acquire, or use a supported present-completion fence on
+its own native present. The native controls cover the tested driver and layer.
+[Issue #112](https://github.com/NVIDIA-RTX/Streamline/issues/112)
+· [Khronos semaphore reuse guidance](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html)
+
+The rebuilt game probes also completed 300 pixel-checked presents and resize
+with 0 errors in native FIFO and 0 with the pacer unloaded. The loaded FIFO
+probe completed the same pixel checks and reported 9 callbacks for the pacer
+VUID. An initial native run separately exposed NGX resources leaking at
+`vkDestroyDevice` and a DLSS DLL fault. The game now releases its own DLSS
+features and allocations before Streamline shutdown, then shuts down direct
+NGX while the Vulkan device is still alive. The native probe was clean after
+that fix. The capability and retirement self-tests passed. The 2x CLI request
+was rejected by the existing gate before generation could start.
+[NVIDIA NGX Vulkan shutdown API](https://github.com/NVIDIA/DLSS/blob/main/include/nvsdk_ngx_vk.h)
+
+## Experimental present fences
+
+Build with `-BuildPacerFences` and add `fenced-fifo`, `fenced-mailbox` and
+`fenced-immediate` to `-Modes`. Set `TOTK_PACER_FRAMES=1200` for eight
+swapchain lifetimes per run. The layer must precede Khronos validation in the
+instance layer list so validation sees the injected fence and host wait.
+
+The layer recognizes Streamline 2.14.16's known pacer semaphore by the exact
+Vulkan debug object name. It leaves the present wait list and both forms of
+queue submission intact. For each affected native present it chains a new
+`VkSwapchainPresentFenceInfoKHR`. Before forwarding a subsequent signal of
+the same semaphore it waits on the fence, which guarantees the previous
+present wait has released the semaphore. It drains remaining fences before
+destroying the semaphore, swapchain or device. The shutdown counters distinguish
+presents, reuse waits and teardown waits. Unknown names pass through untouched.
+The prototype accepts the pacer's single-swapchain present shape without an
+existing present fence.
+
+On RTX 5080 driver 617.14, native and unloaded controls had zero errors.
+With the pacer loaded and generation Off, unfenced FIFO, MAILBOX and IMMEDIATE
+reported 10, 10 and 5 errors in 300 presents. With the layer, two runs of
+1,200 presents per mode completed with zero errors. Each fenced run recorded
+1,200 native presents, 1,192 reuse waits and eight teardown waits. The game
+proxy probe also completed 310 exact-pixel presents across resize and shutdown
+with zero validation errors.
+
+For the development game, stage the layer DLL and manifest beside the
+executable, set `VK_ADD_LAYER_PATH` to that directory and the Khronos layer
+directory, then set `VK_LAYER_VALIDATE_SYNC=1`, `TOTK_VK_VALIDATION=1` and
+`TOTK_EXPERIMENTAL_DLSSG_FENCES=1`. Stage the matching Super Resolution
+`nvngx_dlss.dll` in the Streamline plugin directory if the shared NGX session
+cannot see it next to the game. Use DLSS Quality and `--dlssg=2` for the
+gameplay path that provides verified HUD-less inputs. If the SDK returns no
+new input milestone, this experimental path waits for Streamline's interposed
+device drain before returning GPU snapshots to the application. This is a
+conservative, synchronous retirement path.
+
+The 3440x1440 DLSS Quality gameplay test in MAILBOX reported 240 Streamline
+presents after 120 active 2x application presents. The IMMEDIATE retest also
+reached 240 after 120 and logged 1,428 intercepted native presents across the
+whole run, including menus and loading. Both runs finished with zero Vulkan
+validation errors. Fixed 3x through 6x requests in MAILBOX completed cleanly
+but consistently reported about two presents per active application frame.
+Auto selected 6x and reported roughly three presents per active application
+frame while switching repeatedly between generation and Off. The requested
+multiplier alone is insufficient to verify sustained output.
+
+## Official runtime status
 
 The official latest release remains 2.14.16. Issue #112 remains open, acknowledged
 by NVIDIA; no documented supported fix for this semaphore failure was found in
@@ -85,12 +191,8 @@ the issue, current release/changelog, or NVIDIA Vulkan driver notes. Relevant so
 - https://developer.nvidia.com/vulkan-driver
 - https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html
 
-Production `pacer_validated` remains false. Actual 2x generation was not attempted
-or verified. Existing Auto/fixed ratio settings and activation/retirement code are
-preserved behind that gate. A supported NVIDIA runtime fix must first pass this
-reproduction and the application proxy probe with synchronization validation; then
-the existing 2x gameplay path must verify real SDK-generated presents, completion
-milestones, retirement, resize, and shutdown before exposing active modes.
+Production activation remains Off by default. The experimental layer is a
+separate opt-in route and requires the validation layer and maintenance1 support.
 
 The local evidence bundle contains source, logs, and runtime hashes, with no game
 content or NVIDIA binaries. Nothing has been submitted to NVIDIA automatically.

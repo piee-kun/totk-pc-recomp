@@ -1302,6 +1302,8 @@ void plat_exit(int code) {
     _exit(code);
 }
 
+void plat_exit_no_unload(int code) { plat_exit(code); }   // _exit runs no library destructors
+
 int plat_setenv(const char *name, const char *value) {
     return (value ? setenv(name, value, 1) : unsetenv(name)) == 0;
 }

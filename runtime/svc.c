@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "dlssg.h"
 #include "fs.h"
 #include "host.h"
 #include "kernel.h"
@@ -220,6 +221,7 @@ static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
         prof_write();
         fflush(NULL);
         if (svc_test_exit_hook) return svc_test_exit_hook(0);
+        if (dlssg_runtime_session()) plat_exit_no_unload(0);   // see gfx_window_closed
         plat_exit(0);
     }
     }

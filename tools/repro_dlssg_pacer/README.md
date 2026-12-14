@@ -247,3 +247,16 @@ consecutive eligible frames before resuming.
 
 The local evidence bundle contains source, logs, and runtime hashes, with no game
 content or NVIDIA binaries. Nothing has been submitted to NVIDIA automatically.
+
+### Changes while interpolating
+
+Streamline's Reflex code calls `vkLatencySleepNV` on the host's present thread while its pacer thread presents the same
+swapchain. Validation reported this as a threading error in one run. The layer now holds one lock around each of the two
+native calls. The wait for the sleep semaphore stays outside it.
+
+With that lock, four runs of one scripted sequence in the game had no validation errors: 6x, 2x, Auto, Off and 6x, the
+menu opened and closed, two window resizes, focus lost and regained, minimize and restore, five mode changes 0.3 s apart,
+then the window closed. Interpolation started again after each step that stopped it.
+
+Closing the window used to abort inside the validation layer, because `ExitProcess` runs the unload handlers of
+Streamline's libraries. A game with a Streamline session now ends without them, after its saves and caches are written.

@@ -80,6 +80,8 @@ void gfx_window_closed(void) {
         plat_setenv("TOTK_REEXEC", NULL);   // the new process counts its own address-space retries (memory.c)
         if (!plat_restart()) rt_log("gfx: the restart could not start the game again");
     }
+    // The game's threads still produce frames here, so Streamline cannot be shut down in order as after a --seconds run.
+    if (dlssg_runtime_session()) plat_exit_no_unload(0);
     plat_exit(0);
 }
 

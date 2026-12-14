@@ -888,6 +888,18 @@ void plat_exit(int code) {
     ExitProcess((UINT)code);
 }
 
+// ExitProcess still calls DllMain of every loaded library. Streamline's libraries call Vulkan from there, after the
+// Vulkan layers below them may have been torn down.
+void plat_exit_no_unload(int code) {
+#ifdef TOTK_PGO_GEN
+    __llvm_profile_dump();
+#endif
+    fflush(stdout);
+    fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), (UINT)code);
+    __builtin_trap();
+}
+
 // _putenv_s, not SetEnvironmentVariableA: getenv reads the C runtime's copy of the environment, which only the CRT's
 // own calls update. An empty value removes the variable.
 int plat_setenv(const char *name, const char *value) { return _putenv_s(name, value ? value : "") == 0; }

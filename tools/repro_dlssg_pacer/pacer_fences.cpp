@@ -38,6 +38,8 @@ struct Device {
     std::unordered_set<VkBuffer> scratch_buffers;
     unsigned first_uses{}, widened{}, fills{};
     std::mutex present_mutex;
+    // Held only around a native present or latency sleep call. Always taken after present_mutex.
+    std::mutex swapchain_mutex;
     std::vector<PendingPresent> pending;
     unsigned presents{}, reuse_waits{}, teardown_waits{};
     bool enabled{};
@@ -286,7 +288,10 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
             if (state.is_pacer(info->pWaitSemaphores[index])) item.semaphores.push_back(info->pWaitSemaphores[index]);
         }
     }
-    if (item.semaphores.empty()) return next(queue, info);
+    if (item.semaphores.empty()) {
+        std::lock_guard swapchain_lock(state.swapchain_mutex);
+        return next(queue, info);
+    }
     if (info->swapchainCount != 1) return VK_ERROR_INITIALIZATION_FAILED;
     for (auto node = static_cast<const VkBaseInStructure*>(info->pNext); node; node = node->pNext) {
         if (node->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR) return VK_ERROR_INITIALIZATION_FAILED;
@@ -300,7 +305,10 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
     VkSwapchainPresentFenceInfoKHR fence_info{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR, info->pNext, 1, &item.fence};
     VkPresentInfoKHR fenced = *info;
     fenced.pNext = &fence_info;
-    const VkResult result = next(queue, &fenced);
+    const VkResult result = [&] {
+        std::lock_guard swapchain_lock(state.swapchain_mutex);
+        return next(queue, &fenced);
+    }();
     switch (result) {
         case VK_SUCCESS:
         case VK_SUBOPTIMAL_KHR:
@@ -315,6 +323,15 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
             state.next<PFN_vkDestroyFence>("vkDestroyFence")(state.handle, item.fence, nullptr);
     }
     return result;
+}
+
+// Streamline's Reflex code issues this on the host's thread while its pacer thread presents the same swapchain. The
+// two use unrelated locks. The call only queues a semaphore signal, so the host waits for it outside this lock.
+VKAPI_ATTR VkResult VKAPI_CALL latency_sleep(VkDevice device, VkSwapchainKHR swapchain, const VkLatencySleepInfoNV* info) {
+    auto& state = device_for(device);
+    const auto next = state.next<PFN_vkLatencySleepNV>("vkLatencySleepNV");
+    std::lock_guard lock(state.swapchain_mutex);
+    return next(device, swapchain, info);
 }
 
 template<class Submit, class Signals, class Call>
@@ -398,6 +415,7 @@ PFN_vkVoidFunction device_hook(const char* name) {
 #define HOOK(vulkan, local) if (!std::strcmp(name, #vulkan)) return reinterpret_cast<PFN_vkVoidFunction>(local)
     HOOK(vkDestroyDevice, destroy_device);
     HOOK(vkQueuePresentKHR, present);
+    HOOK(vkLatencySleepNV, latency_sleep);
     HOOK(vkQueueSubmit, submit);
     HOOK(vkQueueSubmit2, submit2<false>);
     HOOK(vkQueueSubmit2KHR, submit2<true>);

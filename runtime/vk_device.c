@@ -139,11 +139,13 @@ static int create_instance(void) {
         validate = 0;
     }
     if (pacer_fences) {
-        if (!validate || !layer_present(layers[0]) ||
+        // The layer finds Streamline's objects by their debug names, so it needs debug utils without validation too. A run
+        // that asked for validation does not go on without it.
+        if ((!validate && cfg_bool("TOTK_VK_VALIDATION")) || !layer_present(layers[0]) ||
             !instance_ext_present(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) ||
             !instance_ext_present(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME) ||
             !instance_ext_present(VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
-            rt_log("DLSS-G: experimental pacer fences require both Vulkan layers, validation and KHR surface maintenance");
+            rt_log("DLSS-G: experimental pacer fences require their Vulkan layer, debug utils, KHR surface maintenance, and validation if set");
             return 0;
         }
         ext[n_ext++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
@@ -152,7 +154,7 @@ static int create_instance(void) {
     const char *ar = cfg_get("TOTK_ADDR_REPORT");
     ab_want = !(ar && !strcmp(ar, "0")) && instance_ext_present(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     if (ab_want && !ab_ring && !(ab_ring = calloc(AB_N, sizeof *ab_ring))) ab_want = 0;
-    if (validate || ab_want) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    if (validate || ab_want || pacer_fences) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
     if (vk_hdr_wanted() && instance_ext_present(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))   // HDR10 surface formats
         ext[n_ext++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
     vk_dlaa_instance_exts(ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
@@ -160,7 +162,7 @@ static int create_instance(void) {
                              .pEngineName = "TotK Recomp", .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
                                .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext,
-                               .enabledLayerCount = pacer_fences ? 2 : validate ? 1 : 0,
+                               .enabledLayerCount = (uint32_t)(pacer_fences != 0) + (uint32_t)(validate != 0),
                                .ppEnabledLayerNames = layers + (pacer_fences ? 0 : 1)};
     rdoc_init();
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)dlssg_instance_proc(NULL, "vkCreateInstance");

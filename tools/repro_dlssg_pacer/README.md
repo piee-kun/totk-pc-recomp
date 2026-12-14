@@ -165,8 +165,10 @@ directory, then set `VK_LAYER_VALIDATE_SYNC=1`, `TOTK_VK_VALIDATION=1` and
 `TOTK_EXPERIMENTAL_DLSSG_FENCES=1`. Stage the matching Super Resolution
 `nvngx_dlss.dll` in the Streamline plugin directory if the shared NGX session
 cannot see it next to the game. Use DLSS Quality and `--dlssg=2` for the
-gameplay path that provides verified HUD-less inputs. The multi-frame follow-up
-below describes how snapshots without a new input milestone are retired.
+gameplay path that provides verified HUD-less inputs. To play or measure speed,
+leave both validation variables unset and keep the rest: the layer works without
+validation. If validation is requested but missing, the game refuses to start
+with the layer. The multi-frame follow-up below describes how snapshots without a new input milestone are retired.
 
 The 3440x1440 DLSS Quality gameplay test in MAILBOX reported 240 Streamline
 presents after 120 active 2x application presents. The IMMEDIATE retest also
@@ -190,7 +192,7 @@ the issue, current release/changelog, or NVIDIA Vulkan driver notes. Relevant so
 - https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html
 
 Production activation remains Off by default. The experimental layer is a
-separate opt-in route and requires the validation layer and maintenance1 support.
+separate opt-in route and requires debug utils and maintenance1 support.
 
 ## Multi-frame follow-up
 
@@ -239,8 +241,7 @@ Streamline copied to the swapchain during a camera pan. Both runs moved about 15
 pixels per application frame, divided into two or six even steps without repeated
 images.
 
-Not covered: changing the ratio, resizing or opening the menu while interpolating,
-long sessions, and performance without validation. The native menu offers Off, Auto
+Not covered: long sessions under validation, and latency. The native menu offers Off, Auto
 and 2x in the opt-in build. Higher ratios remain explicit `--dlssg` requests. Auto
 selects at most 2x, keeps the proxy across brief timing gaps and requires 12
 consecutive eligible frames before resuming.
@@ -260,3 +261,29 @@ then the window closed. Interpolation started again after each step that stopped
 
 Closing the window used to abort inside the validation layer, because `ExitProcess` runs the unload handlers of
 Streamline's libraries. A game with a Streamline session now ends without them, after its saves and caches are written.
+
+### Pauses
+
+Interpolation pauses while the settings menu is open and for frames without verified inputs. Switching the mode to Off
+released NVIDIA's resources, and making them again froze the game for about 150 ms at each resume. The options now set
+`eRetainResourcesWhenOff`. Choosing Off in the menu still unloads the feature, after `slFreeResources`. In a run at
+3440x1440 without validation, five menu pauses made no new feature and no resume took 70 ms. Turning generation back on
+after Off took 171 ms once. The scripted sequence above passed again with no validation errors.
+
+The log gives the reason for each pause (`DLSS-G pause`), up to 200 a run. Some pauses in normal play remain: frames
+where no scene was captured, and draws over the scene by fragment shaders that are not on the list in
+`runtime/vk_dlaa.c`, `vk_dlaa_color_draw`.
+
+### Speed without validation
+
+Frames a second in one slow camera pan, 3440x1440, DLSS Quality, RTX 5080, as Streamline reports them. They were not
+measured on the display.
+
+| Frame limit | Request | Application | Presented |
+|---|---|---:|---:|
+| 60 | Off | 60 | 60 |
+| 60 | 2x | 60 | 120 |
+| 60 | 4x | 58.9 | 235 |
+| 60 | 6x | 45.2 | 270 |
+| 144 | Off | 96.5 | 96.5 |
+| 144 | 2x | 76.7 | 153 |

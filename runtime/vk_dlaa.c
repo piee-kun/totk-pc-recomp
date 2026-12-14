@@ -1278,6 +1278,16 @@ static int fsr_scene_active(void) {
     return !dl_active() && (!strcmp(up, "fsr4") || !strcmp(up, "fsr"));
 }
 
+// Whether a target has the output's shape, within a tenth. The 3D scene always does, at every render scale. The game
+// draws an inventory item's icon as a small scene of its own, G-buffer included (387x288 at a 3440x1440 output); taken
+// for the scene, it was scaled over the picture behind the inventory while the icons were made.
+static int scene_shape(const VkExecTarget *t) {
+    unsigned o[2], s[2];
+    res_sizes(o, s);
+    const uint64_t a = (uint64_t)t->width * o[1], b = (uint64_t)t->height * o[0];
+    return (a > b ? a - b : b - a) * 10 <= b;
+}
+
 void vk_dlaa_pass(VkExec *ex) {
     const VkExecTarget *c = &ex->color[0], *z = &ex->depth;
     int dl = dl_active(), fsr = !dl && fsr_scene_active();
@@ -1285,7 +1295,8 @@ void vk_dlaa_pass(VkExec *ex) {
     // The G-buffer: several colour targets with a D32F depth of at least 640 wide. Only the light target drawn after it
     // arms the frame; at night the game draws into the light target alone with the scene depth before the G-buffer too,
     // and DLAA then ran at a small pass ahead of the whole scene, which reached the screen jittered.
-    if (ex->pass_ncolor >= 3 && z->image && z->format == VK_FORMAT_D32_SFLOAT && z->width >= DLAA_SCENE_MIN_W) {
+    if (ex->pass_ncolor >= 3 && z->image && z->format == VK_FORMAT_D32_SFLOAT && z->width >= DLAA_SCENE_MIN_W &&
+        scene_shape(z)) {
         D.gbuf = 1, D.armed = 0;
         // target 0 is the object-class buffer (RGBA8, the scene size): the characters' bias mask reads its green. A
         // smaller pass of the same shape (640x360, seen while loading) does not replace the scene's in the same frame.
@@ -1299,7 +1310,7 @@ void vk_dlaa_pass(VkExec *ex) {
     // D32F depth after the lighting (852x480 under a 1704x960 scene), and DLSS ran on that and wrote its picture into
     // the scene's own light target, which left every object black.
     if (D.gbuf && ex->pass_ncolor == 1 && c->image && scene_color(c->format) && z->image && z->format == VK_FORMAT_D32_SFLOAT &&
-        c->width == z->width && c->height == z->height && c->width >= DLAA_SCENE_MIN_W &&
+        c->width == z->width && c->height == z->height && c->width >= DLAA_SCENE_MIN_W && scene_shape(c) &&
         (!D.armed || (c->width >= D.color.width && c->height >= D.color.height)) &&
         c->samples <= 1 && !c->is3d) {
         int first = !D.armed;

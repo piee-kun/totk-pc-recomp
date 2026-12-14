@@ -335,6 +335,8 @@ uint32_t sdk_status;
 
 bool make_options(unsigned multiplier, unsigned max_intermediates, sl::DLSSGOptions& options) {
     options = {};
+    // A pause, such as a menu, keeps the feature's memory. Making it again on resume stalled the game for about 150 ms.
+    options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
     if (multiplier == 1) return true;  // eOff
     const unsigned count = fixed_intermediates(multiplier, max_intermediates);
     if (!count) return false;
@@ -428,6 +430,14 @@ int host_create(void *p) { return static_cast<const DlssgHostLifecycle*>(p)->cre
 
 int feature_load(void *, bool enabled) {
     const auto fn = reinterpret_cast<PFun_slSetFeatureLoaded*>(GetProcAddress(module, "slSetFeatureLoaded"));
+    if (!enabled && lifecycle.loaded) {
+        // The player turned generation off, or the swapchain goes away: give back what pauses retain.
+        const auto free_resources = reinterpret_cast<PFun_slFreeResources*>(GetProcAddress(module, "slFreeResources"));
+        const auto freed = free_resources ? free_resources(sl::kFeatureDLSS_G, sl::ViewportHandle{0})
+                                          : sl::Result::eErrorMissingOrInvalidAPI;
+        if (freed != sl::Result::eOk)
+            std::fprintf(stderr, "DLSS-G: retained resources were not freed (%d)\n", static_cast<int>(freed));
+    }
     if (!fn || fn(sl::kFeatureDLSS_G, enabled) != sl::Result::eOk) return 0;
     proxy_images = enabled;
     return 1;

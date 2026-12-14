@@ -532,6 +532,22 @@ static int lifecycle_create(void) {
 static const DlssgHostLifecycle host_lifecycle = {lifecycle_drain, lifecycle_destroy_swapchain, lifecycle_create};
 static const DlssgHostLifecycle shutdown_lifecycle = {lifecycle_drain, lifecycle_destroy_swapchain, lifecycle_no_create};
 
+// Says why interpolation pauses, once per pause.
+static void log_pause(const VkTemporalFrame *f, int loaded_gameplay) {
+    static unsigned logged;
+    if (logged >= 200) return;
+    logged++;
+    char shader[64] = "";
+    const char *why = menu_is_open() ? "settings menu open" : !loaded_gameplay ? "no loaded gameplay" :
+                      !f || !f->depth.image ? "no scene this frame" : !f->pre_hud.image ? "no picture before the HUD" :
+                      f->pre_hud_reject_shader ? shader : !f->final_copy_seen ? "final copy not seen" :
+                      !f->pre_hud_eligible ? "other write to the picture before the HUD" :
+                      !f->hudless_eligible ? "no final picture without the HUD" : "camera or tags";
+    if (f && f->pre_hud_reject_shader)
+        snprintf(shader, sizeof shader, "unknown draw over the scene, shader %016llx", (unsigned long long)f->pre_hud_reject_shader);
+    rt_log("DLSS-G pause %u at frame %llu: %s", logged, (unsigned long long)g_flip_frame, why);
+}
+
 // Queues the present of a blit vk_present_blit left waiting (g_pl held). A swapchain rebuild and the next blit flush it
 // first; the device release drops it.
 static void flip_locked(VkTemporalFrame *frame, uint64_t gpu_value) {
@@ -561,6 +577,7 @@ static void flip_locked(VkTemporalFrame *frame, uint64_t gpu_value) {
             .loaded_gameplay = loaded_gameplay};
         tags_sent = dlssg_tag_present(&input, token);
     }
+    if (tags_sent != 1 && dlssg_generation_active()) log_pause(frame, loaded_gameplay);
     if (dlssg_sync_ratio(&host_lifecycle, tags_sent == 1) != 1) {
         if (dlssg_sync_feature(&host_lifecycle, 1) != 1)
             rt_fatal("DLSS-G: could not recover from a mode change failure");

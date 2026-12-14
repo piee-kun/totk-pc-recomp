@@ -777,24 +777,19 @@ static void tab_screen(float scale) {
     row_render_scale();
     bool ask = rows_upscaler();
     static const char *const fg_values[] = {"off", "auto", "2", "3", "4", "5", "6"};
-    const char *fg_names[] = {menu_text(UI_MENU_OFF), "Auto (Unavailable)", "2x (Unavailable)",
-                             "3x (Unavailable)", "4x (Unavailable)", "5x (Unavailable)", "6x (Unavailable)"};
-    if (dlssg_activation_available()) {
-        static const char *const supported[] = {"Auto", "2x", "3x", "4x", "5x", "6x"};
-        static const char *const unsupported[] = {"Auto (Unsupported)", "2x (Unsupported)", "3x (Unsupported)",
-                                                 "4x (Unsupported)", "5x (Unsupported)", "6x (Unsupported)"};
-        const unsigned maximum = dlssg_max_multiplier();
-        for (unsigned i = 1; i < 7; ++i)
-            fg_names[i] = maximum >= (i == 1 ? 2 : i) ? supported[i - 1] : unsupported[i - 1];
-    }
+    const char *fg_names[] = {menu_text(UI_MENU_OFF), "Auto", "2x", "3x", "4x", "5x", "6x"};
+    const int fg_choices = dlssg_activation_available() && dlssg_max_multiplier() >= 2 ? 3 : 1;
     char fg_note[256];
     const unsigned planned = dlssg_planned_multiplier();
     const char *fg_status = dlssg_unavailable_reason();
+    if (fg_choices > 1 && !*fg_status) fg_status = "3x–6x require further Vulkan validation.";
     if (!strcmp(cfg_value("TOTK_DLSSG"), "auto") && planned > 1) {
         snprintf(fg_note, sizeof fg_note, "Auto target %ux. %s", planned, fg_status);
         fg_status = fg_note;
     }
-    opt_choice_list("TOTK_DLSSG", UI_MENU_DLSSG, fg_values, fg_names, 7, UI_MENU_DLSSG_DESC,
+    if (fg_choices == 1 && !strcmp(cfg_value("TOTK_DLSSG"), "off"))
+        opt_disable_next_text(*fg_status ? fg_status : "DLSS Frame Generation is unavailable on this device.");
+    opt_choice_list("TOTK_DLSSG", UI_MENU_DLSSG, fg_values, fg_names, fg_choices, UI_MENU_DLSSG_DESC,
                     -1, fg_status, true);
     row_shadow_res();
     static const UiTextId aspect[] = {UI_MENU_ASPECT_FIT, UI_MENU_ASPECT_STRETCH};

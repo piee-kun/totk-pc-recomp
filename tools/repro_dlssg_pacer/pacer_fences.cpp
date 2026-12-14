@@ -23,11 +23,20 @@ struct PendingPresent {
     std::vector<VkSemaphore> semaphores;
 };
 
+// An image whose barriers in DLSS-G evaluation omit the clears and copies recorded beside its shader work.
+struct EvaluateImage {
+    VkAccessFlags transfer{};
+    bool clone{}, transitioned{};
+};
+
 struct Device {
     VkDevice handle{};
     PFN_vkGetDeviceProcAddr proc{};
     std::mutex names_mutex;
     std::unordered_set<VkSemaphore> pacer_semaphores;
+    std::unordered_map<VkImage, EvaluateImage> evaluate_images;
+    std::unordered_set<VkBuffer> scratch_buffers;
+    unsigned first_uses{}, widened{}, fills{};
     std::mutex present_mutex;
     std::vector<PendingPresent> pending;
     unsigned presents{}, reuse_waits{}, teardown_waits{};
@@ -158,7 +167,114 @@ VKAPI_ATTR VkResult VKAPI_CALL set_name(VkDevice device, const VkDebugUtilsObjec
         std::lock_guard lock(state.names_mutex);
         state.pacer_semaphores.insert(reinterpret_cast<VkSemaphore>(info->objectHandle));
     }
+    if (result == VK_SUCCESS && state.enabled && info->pObjectName) {
+        const char* name = info->pObjectName;
+        const auto starts = [&](const char* prefix) { return std::strncmp(name, prefix, std::strlen(prefix)) == 0; };
+        const bool scratch = std::strcmp(name, "nv.ngx.dlssg.resource") == 0;
+        std::lock_guard lock(state.names_mutex);
+        if (info->objectType == VK_OBJECT_TYPE_BUFFER) {
+            const auto buffer = reinterpret_cast<VkBuffer>(info->objectHandle);
+            if (scratch) state.scratch_buffers.insert(buffer);
+            else state.scratch_buffers.erase(buffer);
+        } else if (info->objectType == VK_OBJECT_TYPE_IMAGE) {
+            EvaluateImage image{};
+            if (scratch) image.transfer = VK_ACCESS_TRANSFER_WRITE_BIT;
+            else if (starts("nv.sl.dlss_g.tex2d.fake-swapchain-buffer")) image.transfer = VK_ACCESS_TRANSFER_READ_BIT;
+            else if (starts("nv.sl.dlss_g.clone.dlfg-output_"))
+                image = {VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, true, false};
+            // Naming a live image again keeps its first-use state.
+            if (image.transfer) state.evaluate_images.try_emplace(reinterpret_cast<VkImage>(info->objectHandle), image);
+        }
+    }
     return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL destroy_image(VkDevice device, VkImage image, const VkAllocationCallbacks* allocator) {
+    auto& state = device_for(device);
+    {
+        std::lock_guard lock(state.names_mutex);
+        state.evaluate_images.erase(image);
+    }
+    state.next<PFN_vkDestroyImage>("vkDestroyImage")(device, image, allocator);
+}
+
+VKAPI_ATTR void VKAPI_CALL destroy_buffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* allocator) {
+    auto& state = device_for(device);
+    {
+        std::lock_guard lock(state.names_mutex);
+        state.scratch_buffers.erase(buffer);
+    }
+    state.next<PFN_vkDestroyBuffer>("vkDestroyBuffer")(device, buffer, allocator);
+}
+
+// Corrects two faults in the barriers DLSS-G records around an evaluation:
+// - A clone is created UNDEFINED, but its first barrier names TRANSFER_SRC_OPTIMAL as the old layout. Nothing has been
+//   written by then and the evaluation writes the whole clone before it is copied out, so discarding is exact.
+// - Barriers with shader access only also have to order the clears and copies of the same image.
+VKAPI_ATTR void VKAPI_CALL pipeline_barrier(VkCommandBuffer command, VkPipelineStageFlags source,
+    VkPipelineStageFlags destination, VkDependencyFlags dependencies, uint32_t memory_count,
+    const VkMemoryBarrier* memory, uint32_t buffer_count, const VkBufferMemoryBarrier* buffers,
+    uint32_t image_count, const VkImageMemoryBarrier* images) {
+    auto& state = device_for(command);
+    std::vector<VkImageMemoryBarrier> barriers;
+    if (image_count) {
+        constexpr VkAccessFlags shader = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        std::lock_guard lock(state.names_mutex);
+        for (uint32_t index = 0; index < image_count; ++index) {
+            const auto found = state.evaluate_images.find(images[index].image);
+            if (found == state.evaluate_images.end()) continue;
+            auto& image = found->second;
+            auto barrier = images[index];
+            bool changed = false;
+            if (image.clone && !image.transitioned && barrier.oldLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                ++state.first_uses;
+                changed = true;
+            }
+            image.transitioned = true;
+            // Only GENERAL permits both the shader access and the clear or copy. Ownership transfers are left alone.
+            if (barrier.srcQueueFamilyIndex == barrier.dstQueueFamilyIndex &&
+                (barrier.oldLayout == VK_IMAGE_LAYOUT_GENERAL || barrier.newLayout == VK_IMAGE_LAYOUT_GENERAL) &&
+                ((barrier.srcAccessMask | barrier.dstAccessMask) & shader)) {
+                if (barrier.srcAccessMask & shader) {
+                    source |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+                    barrier.srcAccessMask |= image.transfer;
+                }
+                if (barrier.dstAccessMask & shader) {
+                    destination |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+                    barrier.dstAccessMask |= image.transfer;
+                }
+                ++state.widened;
+                changed = true;
+            }
+            if (!changed) continue;
+            if (barriers.empty()) barriers.assign(images, images + image_count);
+            barriers[index] = barrier;
+        }
+    }
+    state.next<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(command, source, destination, dependencies,
+        memory_count, memory, buffer_count, buffers, image_count, barriers.empty() ? images : barriers.data());
+}
+
+// DLSS-G fills a scratch buffer again without ordering the fill after its earlier use. This adds the dependency.
+VKAPI_ATTR void VKAPI_CALL fill_buffer(VkCommandBuffer command, VkBuffer buffer, VkDeviceSize offset,
+    VkDeviceSize size, uint32_t data) {
+    auto& state = device_for(command);
+    bool scratch;
+    {
+        std::lock_guard lock(state.names_mutex);
+        scratch = state.scratch_buffers.contains(buffer);
+        if (scratch) ++state.fills;
+    }
+    if (scratch) {
+        const VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, buffer, 0, VK_WHOLE_SIZE};
+        state.next<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(command,
+            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, nullptr, 1, &barrier, 0, nullptr);
+    }
+    state.next<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(command, buffer, offset, size, data);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* info) {
@@ -255,6 +371,9 @@ VKAPI_ATTR void VKAPI_CALL destroy_swapchain(VkDevice device, VkSwapchainKHR swa
         if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) std::abort();
         if (state.presents) std::fprintf(stderr, "pacer fences: swapchain destroyed, cumulative presents=%u reuse=%u teardown=%u\n",
             state.presents, state.reuse_waits, state.teardown_waits);
+        std::lock_guard names_lock(state.names_mutex);
+        if (state.widened) std::fprintf(stderr, "pacer fences: evaluation corrected, first uses=%u barriers=%u fills=%u\n",
+            state.first_uses, state.widened, state.fills);
     }
     state.next<PFN_vkDestroySwapchainKHR>("vkDestroySwapchainKHR")(device, swapchain, allocator);
 }
@@ -284,6 +403,10 @@ PFN_vkVoidFunction device_hook(const char* name) {
     HOOK(vkQueueSubmit2KHR, submit2<true>);
     HOOK(vkDestroySwapchainKHR, destroy_swapchain);
     HOOK(vkDestroySemaphore, destroy_semaphore);
+    HOOK(vkDestroyImage, destroy_image);
+    HOOK(vkDestroyBuffer, destroy_buffer);
+    HOOK(vkCmdPipelineBarrier, pipeline_barrier);
+    HOOK(vkCmdFillBuffer, fill_buffer);
     HOOK(vkSetDebugUtilsObjectNameEXT, set_name);
     return nullptr;
 }

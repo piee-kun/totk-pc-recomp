@@ -7,7 +7,7 @@
 namespace {
 std::atomic<unsigned> supported_intermediates{}, planned_multiplier{1};
 std::atomic<int> command_line_choice{-2};
-std::atomic<bool> failure_latched{};
+std::atomic<bool> automatic_requested{}, failure_latched{};
 
 struct LifecycleOps {
     void *context;
@@ -54,6 +54,16 @@ struct Lifecycle {
 };
 Lifecycle lifecycle;
 
+constexpr unsigned verified_multiplier = 2;
+constexpr unsigned eligible_frames_to_resume = 12;
+unsigned eligible_frames;
+
+bool sustained_inputs(bool ready) {
+    if (!ready) eligible_frames = 0;
+    else if (eligible_frames < eligible_frames_to_resume) ++eligible_frames;
+    return eligible_frames == eligible_frames_to_resume;
+}
+
 unsigned fixed_intermediates(unsigned multiplier, unsigned max_intermediates) {
     return multiplier >= 2 && multiplier <= 6 && multiplier - 1 <= max_intermediates ? multiplier - 1 : 0;
 }
@@ -65,12 +75,16 @@ struct AutoRatio {
     unsigned candidate{1};
 
     unsigned update(double elapsed, double refresh, unsigned max_intermediates) {
-        if (!std::isfinite(elapsed) || elapsed <= 0 || elapsed > 0.25 ||
-            !std::isfinite(refresh) || refresh <= 0 || !max_intermediates) {
+        if (!std::isfinite(refresh) || refresh <= 0 || !max_intermediates) {
             *this = {};
             return current;
         }
         if (current > max_intermediates + 1) current = 1;
+        if (!std::isfinite(elapsed) || elapsed <= 0 || elapsed > 0.25) {
+            stable_seconds = 0;
+            candidate = current;
+            return current;
+        }
         // Approximately a quarter second of real rendered-frame history.
         const double weight = 1.0 - std::exp(-elapsed / 0.25);
         frame_seconds = frame_seconds ? frame_seconds + weight * (elapsed - frame_seconds) : elapsed;
@@ -96,18 +110,22 @@ struct AutoRatio {
 extern "C" void dlssg_plan_frame(const char *preference, double elapsed, double refresh) {
     // The present worker owns the estimator. The menu reads only the published plan.
     static AutoRatio automatic;
-    const unsigned maximum = supported_intermediates.load(std::memory_order_relaxed);
+    const unsigned reported = supported_intermediates.load(std::memory_order_relaxed);
+    const bool auto_mode = !std::strcmp(preference, "auto");
     unsigned multiplier = 1;
-    if (!std::strcmp(preference, "auto")) {
-        multiplier = automatic.update(elapsed, refresh, maximum);
+    if (auto_mode) {
+        multiplier = automatic.update(elapsed, refresh, reported ? verified_multiplier - 1 : 0);
     } else {
         automatic = {};
         if (preference[0] >= '2' && preference[0] <= '6' && !preference[1]) {
             const unsigned requested = static_cast<unsigned>(preference[0] - '0');
-            if (fixed_intermediates(requested, maximum)) multiplier = requested;
+            const bool explicit_probe = command_line_choice.load(std::memory_order_relaxed) == int(requested);
+            if (fixed_intermediates(requested, reported) && (requested <= verified_multiplier || explicit_probe))
+                multiplier = requested;
         }
     }
     if (!std::strcmp(preference, "off")) failure_latched.store(false, std::memory_order_relaxed);
+    automatic_requested.store(auto_mode && reported, std::memory_order_relaxed);
     planned_multiplier.store(multiplier, std::memory_order_relaxed);
 }
 
@@ -126,19 +144,26 @@ extern "C" int dlssg_policy_selftest(void) {
     AutoRatio limited;
     for (unsigned i = 0; i < 120; ++i) limited.update(1.0 / 60.0, 360, 1);
     if (limited.current != 2 || limited.update(1.0 / 60.0, 60, 1) != 2) return 0;
+    if (limited.update(0.5, 360, 1) != 2) return 0;
     for (unsigned i = 0; i < 120; ++i) limited.update(1.0 / 60.0, 60, 1);
     if (limited.current != 1 || limited.update(1.0 / 60.0, 0, 1) != 1) return 0;
     supported_intermediates.store(5, std::memory_order_relaxed);
     dlssg_plan_frame("6", 1.0 / 60.0, 360);
-    int ok = dlssg_planned_multiplier() == 6;
+    int ok = dlssg_planned_multiplier() == 1;
+    command_line_choice.store(6, std::memory_order_relaxed);
+    dlssg_plan_frame("6", 1.0 / 60.0, 360);
+    ok = ok && dlssg_planned_multiplier() == 6;
+    command_line_choice.store(-2, std::memory_order_relaxed);
     for (unsigned i = 0; i < 120; ++i) dlssg_plan_frame("auto", 1.0 / 60.0, 240);
-    ok = ok && dlssg_planned_multiplier() == 4;
+    ok = ok && dlssg_planned_multiplier() == 2;
     supported_intermediates.store(1, std::memory_order_relaxed);
     dlssg_plan_frame("6", 1.0 / 60.0, 360);
     ok = ok && dlssg_planned_multiplier() == 1;
     dlssg_plan_frame("off", 1.0 / 60.0, 360);
     supported_intermediates.store(0, std::memory_order_relaxed);
-    return ok && dlssg_planned_multiplier() == 1;
+    ok = ok && dlssg_planned_multiplier() == 1 && !sustained_inputs(false);
+    for (unsigned frame = 1; frame < eligible_frames_to_resume; ++frame) ok = !sustained_inputs(true) && ok;
+    return sustained_inputs(true) && sustained_inputs(true) && !sustained_inputs(false) && !sustained_inputs(true) && ok;
 }
 
 extern "C" int dlssg_experimental_pacer_fences(void) {
@@ -153,7 +178,7 @@ extern "C" int dlssg_experimental_pacer_fences(void) {
 extern "C" int dlssg_activation_available(void) { return dlssg_experimental_pacer_fences(); }
 extern "C" unsigned dlssg_max_multiplier(void) {
     const unsigned maximum = supported_intermediates.load(std::memory_order_relaxed);
-    return maximum < 5 ? maximum + 1 : 6;
+    return maximum ? verified_multiplier : 1;
 }
 
 extern "C" int dlssg_lifecycle_selftest(void) {
@@ -304,6 +329,7 @@ bool apply_reflex(bool generation) {
 }
 bool tag_diagnostics, runtime_session, adapter_supported;
 uint64_t runtime_presents, runtime_active_presents, sdk_presents;
+uint32_t frames_presented;  // from the latest state query
 uint32_t sdk_status;
 // Lifecycle changes run on the presentation thread while the host swapchain lock is held.
 
@@ -314,11 +340,9 @@ bool make_options(unsigned multiplier, unsigned max_intermediates, sl::DLSSGOpti
     if (!count) return false;
     options.mode = sl::DLSSGMode::eOn;
     options.numFramesToGenerate = count;
-    options.flags = sl::DLSSGFlags::eDynamicResolutionEnabled;
     return true;
 }
 uint64_t last_constants_frame;
-float last_near, last_far;
 bool has_constants_history;
 unsigned logged_gameplay_inputs, logged_gameplay_rejections, logged_hudless_inputs;
 }
@@ -438,13 +462,15 @@ int transition(const DlssgHostLifecycle *host, bool loaded, unsigned multiplier)
 extern "C" int dlssg_sync_feature(const DlssgHostLifecycle *host, int shutdown) {
     if (!runtime_session) return 1;
     const bool loaded = !shutdown && !failure_latched.load(std::memory_order_relaxed) &&
-                        dlssg_activation_available() && dlssg_planned_multiplier() > 1;
+                        dlssg_activation_available() &&
+                        (dlssg_planned_multiplier() > 1 || automatic_requested.load(std::memory_order_relaxed));
     return transition(host, loaded, loaded && lifecycle.loaded ? lifecycle.multiplier : 1);
 }
 
 extern "C" int dlssg_sync_ratio(const DlssgHostLifecycle *host, int inputs_ready) {
+    const bool eligible = sustained_inputs(runtime_session && lifecycle.loaded && inputs_ready);
     if (!runtime_session || !lifecycle.loaded) return 1;
-    const unsigned multiplier = inputs_ready ? dlssg_planned_multiplier() : 1;
+    const unsigned multiplier = eligible ? dlssg_planned_multiplier() : 1;
     return transition(host, true, multiplier);
 }
 
@@ -464,12 +490,14 @@ extern "C" void dlssg_sleep_frame(void *token) {
 extern "C" void dlssg_shutdown(void) {
     supported_intermediates.store(0, std::memory_order_relaxed);
     planned_multiplier.store(1, std::memory_order_relaxed);
+    automatic_requested.store(false, std::memory_order_relaxed);
     tag_diagnostics = false;
     lifecycle = {};
     runtime_session = false;
     adapter_supported = false;
     command_line_choice.store(-2, std::memory_order_relaxed);
     has_constants_history = false;
+    eligible_frames = 0;
     logged_gameplay_inputs = logged_gameplay_rejections = logged_hudless_inputs = 0;
     set_marker = nullptr;
     reflex_sleep = nullptr;
@@ -717,8 +745,7 @@ extern "C" int dlssg_tag_present(const DlssgTagFrame *frame, void *handle) {
                          index, frame->depth_minus_w, frame->depth_range[0], frame->depth_range[1]);
         return 0;
     }
-    const bool reset = frame->reset || !has_constants_history || last_constants_frame + 1 != frame->frame_id ||
-                       last_near != constants.cameraNear || last_far != constants.cameraFar;
+    const bool reset = frame->reset || !has_constants_history || last_constants_frame + 1 != frame->frame_id;
     constants.reset = reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     auto result = set_constants(constants, *token, sl::ViewportHandle{0});
     if (result != sl::Result::eOk) {
@@ -751,8 +778,6 @@ extern "C" int dlssg_tag_present(const DlssgTagFrame *frame, void *handle) {
     result = set_tags(*token, sl::ViewportHandle{0}, tags, has_hudless ? 3 : 2, nullptr);
     has_constants_history = result == sl::Result::eOk;
     last_constants_frame = frame->frame_id;
-    last_near = constants.cameraNear;
-    last_far = constants.cameraFar;
     if (result != sl::Result::eOk) {
         std::fprintf(stderr, "DLSS-G tags: frame %u failed (%d)\n", index, static_cast<int>(result));
     } else if (frame->loaded_gameplay && ((has_hudless && logged_hudless_inputs < 12) || logged_gameplay_inputs < 12)) {
@@ -776,7 +801,7 @@ extern "C" int dlssg_query_completion(DlssgCompletion *completion) {
     sl::DLSSGState state{};
     if (reinterpret_cast<PFun_slDLSSGGetState*>(entry)(sl::ViewportHandle{0}, state, nullptr) != sl::Result::eOk)
         return 0;
-    if (runtime_session && dlssg_uses_proxy_swapchain()) sdk_presents += state.numFramesActuallyPresented;
+    frames_presented = state.numFramesActuallyPresented;
     sdk_status = static_cast<uint32_t>(state.status);
     *completion = {reinterpret_cast<VkSemaphore>(state.inputsProcessingCompletionFence),
                    state.lastPresentInputsProcessingCompletionFenceValue};
@@ -791,6 +816,8 @@ extern "C" int dlssg_note_present(void *token, int result, DlssgCompletion *comp
     }
     if (!dlssg_generation_active()) return 1;
     if (!dlssg_query_completion(completion)) return 0;
+    // The state repeats its count until the next present, so add it only in the query after each present.
+    if (dlssg_uses_proxy_swapchain()) sdk_presents += frames_presented;
     if (runtime_active_presents <= 12 || runtime_active_presents % 120 == 0)
         std::fprintf(stderr, "DLSS-G active: frame %u, ratio %ux, app presents %llu, active app presents %llu, SDK presents %llu, input milestone %llu, SDK status %#x\n",
                      token ? static_cast<uint32_t>(*static_cast<sl::FrameToken*>(token)) : 0,

@@ -388,6 +388,7 @@ typedef struct {
 // Guarded by g_pl, which also protects the swapchain and the borrowed completion semaphore.
 static InputRetirement input_retire[INPUT_RETIRE_CAP];
 static unsigned input_head, input_count;
+static unsigned input_drains;
 
 static int new_input_completion(DlssgCompletion before, DlssgCompletion after) {
     // A semaphore replacement during a single present cannot establish a baseline.
@@ -404,10 +405,41 @@ static VkResult input_ready(const InputRetirement *pending, int wait) {
     return vkWaitSemaphores(c->device, &info, wait ? 5000000000ull : 0);
 }
 
+// A frame presented while interpolation was suspended has no milestone (value 0). Streamline signals its timeline in
+// present order, so the next milestone on the same timeline also covers that frame. A replaced timeline proves nothing.
+static int adopt_completion(DlssgCompletion *pending, DlssgCompletion later) {
+    if (pending->value || !later.value || (pending->semaphore && pending->semaphore != later.semaphore)) return 0;
+    *pending = later;
+    return 1;
+}
+
+static void drain_device_inputs(void) {
+    vk_queue_lock();
+    plat_rmutex_lock(&g_swapchain_calls);
+    const VkResult result = dlssg_present_dispatch()->device_wait_idle(vk_ctx()->device);
+    plat_rmutex_unlock(&g_swapchain_calls);
+    vk_queue_unlock();
+    if (result != VK_SUCCESS)
+        rt_fatal("DLSS-G: could not drain %u retained inputs (%d)", input_count, (int)result);
+    if (++input_drains <= 4 || input_drains % 120 == 0)
+        rt_log("DLSS-G retirement: device drained %u inputs, the oldest without a milestone (batch %u)",
+               input_count, input_drains);
+    while (input_count) {
+        vk_dlaa_release_temporal(&input_retire[input_head].frame);
+        input_head = (input_head + 1) % INPUT_RETIRE_CAP;
+        input_count--;
+    }
+}
+
 static void collect_inputs(int drain) {
     while (input_count) {
         InputRetirement *pending = &input_retire[input_head];
         const int wait = drain || input_count == INPUT_RETIRE_CAP;
+        if (!pending->completion.value) {
+            // Streamline suspends interpolation for the next present after a drain, so drain only without an alternative.
+            if (wait) drain_device_inputs();
+            return;
+        }
         const VkResult result = input_ready(pending, wait);
         if (result == VK_TIMEOUT && !wait) return;
         if (result != VK_SUCCESS)
@@ -424,6 +456,8 @@ static void collect_inputs(int drain) {
 }
 
 static void retain_inputs(VkTemporalFrame *frame, uint64_t gpu_value, DlssgCompletion completion) {
+    for (unsigned i = 0; i < input_count; ++i)
+        adopt_completion(&input_retire[(input_head + i) % INPUT_RETIRE_CAP].completion, completion);
     const unsigned tail = (input_head + input_count) % INPUT_RETIRE_CAP;
     input_retire[tail] = (InputRetirement){*frame, gpu_value, completion};
     input_count++;
@@ -438,7 +472,13 @@ void vk_present_drain_inputs(void) {
 
 int vk_present_retirement_selftest(void) {
     const VkSemaphore a = (VkSemaphore)(uintptr_t)1, b = (VkSemaphore)(uintptr_t)2;
-    return new_input_completion((DlssgCompletion){0}, (DlssgCompletion){a, 3}) &&
+    DlssgCompletion unseen = {0}, waiting = {a, 0}, replaced = {a, 0}, known = {a, 3};
+    const int adopted = adopt_completion(&unseen, (DlssgCompletion){a, 4}) && unseen.semaphore == a && unseen.value == 4 &&
+                        adopt_completion(&waiting, (DlssgCompletion){a, 4}) && waiting.value == 4 &&
+                        !adopt_completion(&replaced, (DlssgCompletion){b, 4}) && !replaced.value &&
+                        !adopt_completion(&replaced, (DlssgCompletion){a, 0}) &&
+                        !adopt_completion(&known, (DlssgCompletion){a, 4}) && known.value == 3;
+    return adopted && new_input_completion((DlssgCompletion){0}, (DlssgCompletion){a, 3}) &&
            new_input_completion((DlssgCompletion){a, 3}, (DlssgCompletion){a, 4}) &&
            !new_input_completion((DlssgCompletion){a, 3}, (DlssgCompletion){a, 3}) &&
            !new_input_completion((DlssgCompletion){a, 3}, (DlssgCompletion){a, 2}) &&
@@ -499,7 +539,9 @@ static void flip_locked(VkTemporalFrame *frame, uint64_t gpu_value) {
     void *token = g_flip_token;
     g_flip_token = NULL;
     int tags_sent = 0;
-    if (frame && frame->frame_id == g_flip_frame && frame->depth.image && token) {
+    const int loaded_gameplay = frame_step_world_us() >= 0;
+    if (frame && frame->frame_id == g_flip_frame && frame->depth.image && token &&
+        (!dlssg_runtime_session() || (loaded_gameplay && !menu_is_open()))) {
         const VkTemporalImage *d = &frame->depth, *m = &frame->motion;
         const DlssgTagFrame input = {
             .frame_id = frame->frame_id, .width = frame->width, .height = frame->height,
@@ -514,7 +556,7 @@ static void flip_locked(VkTemporalFrame *frame, uint64_t gpu_value) {
             .motion_scale = {frame->motion_scale[0], frame->motion_scale[1]},
             .depth_range = {frame->depth_range[0], frame->depth_range[1]},
             .depth_minus_w = frame->depth_minus_w, .reset = frame->reset,
-            .loaded_gameplay = frame_step_world_us() >= 0};
+            .loaded_gameplay = loaded_gameplay};
         tags_sent = dlssg_tag_present(&input, token);
     }
     if (dlssg_sync_ratio(&host_lifecycle, tags_sent == 1) != 1) {
@@ -556,21 +598,9 @@ static void flip_locked(VkTemporalFrame *frame, uint64_t gpu_value) {
                      (unsigned long long)g_flip_frame, (int)r);
         if (new_input_completion(previous, completion)) {
             retain_inputs(frame, gpu_value, completion);
-        } else if (dlssg_experimental_pacer_fences()) {
-            static unsigned drained;
-            vk_queue_lock();
-            plat_rmutex_lock(&g_swapchain_calls);
-            VkResult idle = dlssg_present_dispatch()->device_wait_idle(vk_ctx()->device);
-            plat_rmutex_unlock(&g_swapchain_calls);
-            vk_queue_unlock();
-            if (idle != VK_SUCCESS)
-                rt_fatal("DLSS-G: could not drain SDK inputs for frame %llu (%d)",
-                         (unsigned long long)g_flip_frame, (int)idle);
-            if (++drained <= 12 || drained % 120 == 0)
-                rt_log("DLSS-G retirement: frame %llu drained via Streamline device idle; no new SDK milestone (%u drains)",
-                       (unsigned long long)g_flip_frame, drained);
         } else {
-            rt_fatal("DLSS-G: frame %llu did not provide a new input completion", (unsigned long long)g_flip_frame);
+            // Keep the timeline seen before this present, so only a later milestone on it can release the frame.
+            retain_inputs(frame, gpu_value, (DlssgCompletion){previous.semaphore, 0});
         }
     }
     static unsigned logged_lifecycle;

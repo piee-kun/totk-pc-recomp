@@ -165,10 +165,8 @@ directory, then set `VK_LAYER_VALIDATE_SYNC=1`, `TOTK_VK_VALIDATION=1` and
 `TOTK_EXPERIMENTAL_DLSSG_FENCES=1`. Stage the matching Super Resolution
 `nvngx_dlss.dll` in the Streamline plugin directory if the shared NGX session
 cannot see it next to the game. Use DLSS Quality and `--dlssg=2` for the
-gameplay path that provides verified HUD-less inputs. If the SDK returns no
-new input milestone, this experimental path waits for Streamline's interposed
-device drain before returning GPU snapshots to the application. This is a
-conservative, synchronous retirement path.
+gameplay path that provides verified HUD-less inputs. The multi-frame follow-up
+below describes how snapshots without a new input milestone are retired.
 
 The 3440x1440 DLSS Quality gameplay test in MAILBOX reported 240 Streamline
 presents after 120 active 2x application presents. The IMMEDIATE retest also
@@ -193,6 +191,59 @@ the issue, current release/changelog, or NVIDIA Vulkan driver notes. Relevant so
 
 Production activation remains Off by default. The experimental layer is a
 separate opt-in route and requires the validation layer and maintenance1 support.
+
+## Multi-frame follow-up
+
+Interpolating in foreground gameplay exposed three more faults, all in commands
+recorded by `nv.ngx.dlssg.Evaluate` and Streamline. They are separate from the
+present semaphore reuse. [Streamline issue #84](https://github.com/NVIDIA-RTX/Streamline/issues/84)
+reports related ones. The layer corrects them for objects with NVIDIA's names:
+
+- Each `nv.sl.dlss_g.clone.dlfg-output_*` image is created `UNDEFINED`, but its
+  first barrier names `TRANSFER_SRC_OPTIMAL` as the old layout. Streamline's public
+  `source/platforms/sl.chi/vulkan.cpp` ignores the requested initial state when it
+  creates a texture. The layer changes the old layout of that first barrier to
+  `UNDEFINED`. A command trace showed an output-sized kernel launch while each clone
+  was writable and before it was copied to a swapchain image.
+- Barriers around scratch, proxy and clone images cover shader access only,
+  although the same images are cleared and copied. The layer adds transfer scope.
+- A scratch buffer is filled again without ordering the fill after its earlier use.
+  The layer adds a buffer barrier before the fill.
+
+The retirement queue keeps a snapshot without an SDK milestone until a later
+present supplies one on the same timeline, which Streamline signals in present
+order. It drains the device only if the queue is full, or before a mode change,
+resize or shutdown, and the oldest snapshot still has no milestone. An earlier
+version drained whenever a full queue held any such snapshot. Streamline suspended
+interpolation for the frame after each drain, which left another snapshot without
+a milestone and repeated the drain about every 17 frames.
+
+Tested on 2026-12-14 in focused gameplay with DLSS Quality at 2560x1440 requested,
+IMMEDIATE and synchronization validation. Each run covers about 17 seconds:
+
+| Request | Active application presents | SDK presents | Validation errors |
+|---|---:|---:|---:|
+| 2x | 135 | 269 | 0 |
+| 3x | 135 | 403 | 0 |
+| 4x | 135 | 537 | 0 |
+| 5x | 135 | 671 | 0 |
+| 6x | 135 | 805 | 0 |
+| Auto, selecting 2x | 135 | 269 | 0 |
+
+Each total is one present for the first active frame and the full ratio for every
+later one. Interpolation stayed enabled until shutdown. Earlier SDK totals in this
+file counted each present twice, because the state was also read before the present.
+
+In separate 2x and 6x runs, a diagnostic build of the layer saved the images that
+Streamline copied to the swapchain during a camera pan. Both runs moved about 15
+pixels per application frame, divided into two or six even steps without repeated
+images.
+
+Not covered: changing the ratio, resizing or opening the menu while interpolating,
+long sessions, and performance without validation. The native menu offers Off, Auto
+and 2x in the opt-in build. Higher ratios remain explicit `--dlssg` requests. Auto
+selects at most 2x, keeps the proxy across brief timing gaps and requires 12
+consecutive eligible frames before resuming.
 
 The local evidence bundle contains source, logs, and runtime hashes, with no game
 content or NVIDIA binaries. Nothing has been submitted to NVIDIA automatically.
